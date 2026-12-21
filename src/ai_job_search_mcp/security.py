@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from .models import SecurityError, ValidationError, WorkspaceConfig
+
+DENIED_HOME_DIRS: tuple[str, ...] = (".ssh", ".aws", ".gnupg")
+PROTECTED_FRAMEWORK_PREFIXES: tuple[str, ...] = (
+    ".claude",
+    ".agents",
+    ".github",
+    "tools",
+    "node_modules",
+)
+PROTECTED_FRAMEWORK_FILES: frozenset[str] = frozenset(
+    {"salary_lookup.py", "bunfig.toml", ".npmrc"}
+)
+STRUCTURED_STATE_FILES: frozenset[str] = frozenset(
+    {"job_search_tracker.csv", "job_scraper/seen_jobs.json"}
+)
+ALLOWED_USER_DATA_WRITE_PREFIXES: tuple[str, ...] = (
+    "cv",
+    "cover_letters",
+    "documents/applications",
+    "company_research",
+    "upskill",
+    "reports",
+    "gmail_sync",
+)
+
+FLAG_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PORTAL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def _is_env_name(name: str) -> bool:
+    lowered = name.lower()
+    return lowered == ".env" or lowered.startswith(".env.")
+
+
+def _is_same_or_under_dir_by_identity(candidate: Path, base: Path) -> bool:
+    resolved_base = base.resolve()
+    try:
+        if candidate.resolve().is_relative_to(resolved_base):
+            return True
+    except (OSError, ValueError):
+        pass
+
+    probe = candidate
+    while not probe.exists():
+        parent = probe.parent
+        if parent == probe:
+            return False
+        probe = parent
+    for ancestor in (probe, *probe.parents):
+        try:
+            if os.path.samefile(ancestor, resolved_base):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def assert_not_denied(path: Path) -> None:
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise SecurityError("Path contains a null byte.")
+
+    for segment in path.parts:
+        if _is_env_name(segment):
+            raise SecurityError(f"Access to secret file {segment!r} is denied.")
+
+    try:
+        resolved = path.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise SecurityError(f"Cannot resolve path {path}: {exc}") from exc
+
+    for segment in resolved.parts:
+        if _is_env_name(segment):
+            raise SecurityError(f"Access to secret file {segment!r} is denied.")
+
+    home = Path.home().resolve()
+    for dirname in DENIED_HOME_DIRS:
+        denied_root = home / dirname
+        if _is_same_or_under_dir_by_identity(resolved, denied_root):
+            raise SecurityError(f"Access to {denied_root} is denied.")
+
+
+def resolve_jailed_path(
+    root: Path,
+    rel_or_abs: str | Path,
+    *,
+    must_exist: bool = False,
+) -> Path:
+    raw = str(rel_or_abs)
+    if "\x00" in raw:
+        raise SecurityError("Path contains a null byte.")
+    if not raw.strip():
+        raise ValidationError("Path must not be empty.")
+
+    root_resolved = root.expanduser().resolve()
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = root_resolved / candidate
+
+    assert_not_denied(candidate)
+
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise SecurityError(f"Cannot resolve path {rel_or_abs!r}: {exc}") from exc
+
+    assert_not_denied(resolved)
+
+    if not _is_same_or_under_dir_by_identity(resolved, root_resolved):
+        raise SecurityError(f"Path escapes target workspace root: {rel_or_abs!r}")
+
+    if candidate.is_symlink():
+        target = candidate.resolve()
+        if not _is_same_or_under_dir_by_identity(target, root_resolved):
+            raise SecurityError(f"Symlink escapes target workspace root: {rel_or_abs!r}")
+
+    if must_exist and not resolved.exists():
+        raise ValidationError(f"Path does not exist: {rel_or_abs!r}")
+
+    return resolved
+
+
+def workspace_relative_posix(root: Path, resolved: Path) -> str:
+    root_resolved = root.expanduser().resolve()
+    try:
+        return resolved.relative_to(root_resolved).as_posix()
+    except ValueError as exc:
+        raise SecurityError(f"Path escapes target workspace root: {resolved}") from exc
+
+
+def _is_outcome_file(rel_lower: str) -> bool:
+    parts = rel_lower.split("/")
+    return (
+        len(parts) == 4
+        and parts[0] == "documents"
+        and parts[1] == "applications"
+        and parts[3] == "outcome.md"
+    )
+
+
+def assert_write_allowed(
+    config: WorkspaceConfig,
+    rel_or_abs: str | Path,
+    *,
+    allow_structured: bool = False,
+) -> Path:
+    resolved = resolve_jailed_path(config.root, rel_or_abs)
+    rel = workspace_relative_posix(config.root, resolved)
+    rel_lower = rel.lower()
+    parts_lower = rel_lower.split("/")
+    filename_lower = parts_lower[-1] if parts_lower else ""
+
+    if not rel or rel == ".":
+        raise SecurityError("Refusing to write to the workspace root directory itself.")
+    if parts_lower[0] == ".git":
+        raise SecurityError("Writes inside .git/ are unconditionally blocked.")
+
+    if not allow_structured and (
+        rel_lower in STRUCTURED_STATE_FILES or _is_outcome_file(rel_lower)
+    ):
+        raise SecurityError(
+            f"Direct writes to structured state file {rel!r} are blocked. "
+            "Use the dedicated tracker, outcome, scrape, or rank tool instead."
+        )
+
+    if rel_lower == "claude.md" and not config.allow_profile_edits:
+        raise SecurityError(
+            "Writes to CLAUDE.md are blocked unless allow_profile_edits is enabled."
+        )
+
+    in_protected_dir = parts_lower[0] in PROTECTED_FRAMEWORK_PREFIXES
+    is_protected_file = filename_lower in PROTECTED_FRAMEWORK_FILES
+    if (in_protected_dir or is_protected_file) and not config.allow_framework_edits:
+        raise SecurityError(
+            f"Writes to protected framework path {rel!r} are blocked unless "
+            "allow_framework_edits is enabled."
+        )
+
+    if not config.allow_framework_edits and not allow_structured:
+        allowed = (
+            (rel_lower == "claude.md" and config.allow_profile_edits)
+            or any(
+                rel_lower == prefix or rel_lower.startswith(prefix + "/")
+                for prefix in ALLOWED_USER_DATA_WRITE_PREFIXES
+            )
+        )
+        if not allowed:
+            raise SecurityError(
+                f"Writes outside the user data surface ({rel!r}) are blocked."
+            )
+
+    return resolved
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def validate_portal_name(portal: str) -> str:
+    cleaned = (portal or "").strip()
+    if not PORTAL_NAME_RE.fullmatch(cleaned):
+        raise ValidationError(
+            f"Invalid portal name {portal!r}. Expected lowercase letters, digits, and hyphens."
+        )
+    return cleaned
+
+
+def validate_extra_flags(
+    extra_flags: dict[str, str | bool | list[str]] | None,
+) -> list[str]:
+    if not extra_flags:
+        return []
+    if not isinstance(extra_flags, dict):
+        raise ValidationError("extra_flags must be a JSON object mapping flag names to values.")
+
+    argv: list[str] = []
+    for raw_key, value in extra_flags.items():
+        if not isinstance(raw_key, str):
+            raise ValidationError(f"Flag name must be a string, got {type(raw_key).__name__}.")
+        key = raw_key.lstrip("-")
+        if key == "format":
+            raise SecurityError("Overriding --format in extra_flags is not allowed.")
+        if not FLAG_NAME_RE.fullmatch(key):
+            raise SecurityError(
+                f"Invalid flag name {raw_key!r}. Allowed pattern: ^[a-z][a-z0-9-]*$."
+            )
+        flag = f"--{key}"
+        if isinstance(value, bool):
+            if value:
+                argv.append(flag)
+        elif isinstance(value, str):
+            if "\x00" in value:
+                raise SecurityError(f"Flag {flag} value contains a null byte.")
+            argv.extend([flag, value])
+        elif isinstance(value, list):
+            for item in value:
+                text = str(item)
+                if "\x00" in text:
+                    raise SecurityError(f"Flag {flag} value contains a null byte.")
+                argv.extend([flag, text])
+        elif isinstance(value, (int, float)):
+            argv.extend([flag, str(value)])
+        else:
+            raise ValidationError(f"Unsupported value type for flag {flag}: {type(value).__name__}.")
+    return argv
+
+
+def sanitize_csv_field(value: str | int | float | None) -> str:
+    """Keep fields compatible with upstream's unquoted CSV readers."""
+    if value is None:
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ").replace('"', "")
+    text = text.replace(",", " - ")
+    return " ".join(text.split())

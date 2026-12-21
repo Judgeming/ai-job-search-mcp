@@ -1,0 +1,261 @@
+# ai-job-search-mcp
+
+[![CI](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-purple.svg)](https://modelcontextprotocol.io/)
+[![Upstream: ai-job-search](https://img.shields.io/badge/upstream-ai--job--search-black.svg)](https://github.com/ai-job-search-dev/ai-job-search)
+
+Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your Google AI subscription, and save your Antigravity usage for coding.
+
+## Why this exists
+
+Job search workflows in `ai-job-search` send long job postings, full candidate profiles, portal JSON results, and LaTeX source files on every turn. Running `/scrape`, `/rank`, `/apply`, `/interview`, and `/upskill` inside Antigravity spends Antigravity quota that you may prefer to keep for software engineering.
+
+If you have a Google AI subscription, such as Google AI Pro or Google AI Ultra, your plan includes separate usage in the Gemini desktop app and Gemini web. `ai-job-search-mcp` exposes your local `ai-job-search` checkout to those Gemini clients over an authenticated Model Context Protocol (MCP) connection.
+
+Key properties of this design:
+
+- **Save Antigravity usage.** Offload prompt-heavy job discovery, ranking, CV tailoring, and interview prep to the Gemini desktop app and Gemini web under your Google AI subscription.
+- **Keep personal data local.** No CVs, cover letters, tracker rows, or secrets live in this repository. All job search state stays inside your local `ai-job-search` workspace.
+- **Zero edits to upstream.** This server runs as an independent sidecar package and calls upstream `tools/*.py` scripts and Bun portal CLIs as subprocesses, so upstream merges stay clean.
+- **Optional local client support.** Pass `--local-only` if you still want unauthenticated loopback HTTP for local MCP clients such as Antigravity or Gemini CLI.
+
+## How it works
+
+Both the Gemini desktop app and Gemini web connect to remote MCP servers from Google infrastructure over HTTPS and cannot reach `127.0.0.1` directly. `ai-job-search-mcp` keeps its HTTP server bound strictly to loopback (`127.0.0.1:8765`), puts OAuth 2.1 with PKCE in front of `/mcp`, and reaches Gemini through an outbound HTTPS tunnel.
+
+```mermaid
+flowchart LR
+    Gemini["Gemini desktop app or Gemini web"] -->|"HTTPS + OAuth 2.1 (PKCE)"| Tunnel["Cloudflare Tunnel or Tailscale Funnel"]
+    Tunnel -->|"Loopback HTTP (127.0.0.1:8765)"| Server["ai-job-search-mcp"]
+    Server -->|"Subprocess and path-confined I/O"| Workspace["Local ai-job-search workspace"]
+```
+
+Persistent OAuth state for permanent URL modes lives outside your workspace in your operating system state directory (`%LOCALAPPDATA%\ai-job-search-mcp` on Windows, `~/.local/state/ai-job-search-mcp` on macOS and Linux). Quick Tunnel mode keeps OAuth credentials in memory only.
+
+## Requirements
+
+Install the following before you start the server:
+
+- Python 3.10 or newer (or `uv`)
+- A local checkout of [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search)
+- `cloudflared` for Quick Tunnel and Cloudflare Named Tunnel modes (`winget install Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS). You can skip `cloudflared` when you use Tailscale Funnel or `--local-only`.
+- `bun` for portal search CLIs
+- `lualatex` and `xelatex` for compiling CV and cover letter PDFs
+- Optional: Poppler `pdftotext` with `-bbox` support for `tools/verify_layout.py` (when missing, layout checks report `skipped`)
+
+## Quickstart
+
+Follow these steps to connect the Gemini desktop app or Gemini web in a few minutes using the default Quick Tunnel mode.
+
+1. Clone both repositories side by side so the launcher discovers your `ai-job-search` workspace automatically (or pass `--root <path>` when you start the server):
+
+   ```bash
+   git clone https://github.com/ai-job-search-dev/ai-job-search.git
+   git clone https://github.com/Judgeming/ai-job-search-mcp.git
+   cd ai-job-search-mcp
+   ```
+
+2. Start the MCP server with the launcher for your operating system:
+
+   ```powershell
+   # Windows
+   .\connect.cmd
+   ```
+
+   ```bash
+   # macOS and Linux
+   ./connect.sh
+   ```
+
+   The launcher creates `.venv`, installs `ai-job-search-mcp`, starts the loopback server on `127.0.0.1:8765`, opens a zero-config Cloudflare Quick Tunnel (`https://<random>.trycloudflare.com`), and prints:
+
+   - `Gemini Web MCP URL`
+   - `OAuth Approval Code` (an 8-character code)
+   - `OAuth Client ID` and `OAuth Client Secret` (optional when Gemini uses Dynamic Client Registration)
+
+3. Add the server in the Gemini desktop app or Gemini web:
+
+   - Open MCP server settings in the Gemini desktop app or Gemini web and add a custom MCP server.
+   - Paste the printed `Gemini Web MCP URL`. If Gemini asks for OAuth credentials, paste the printed `OAuth Client ID` and `OAuth Client Secret`.
+   - When the browser opens the authorization page, type the 8-character `OAuth Approval Code` and select **Approve**.
+
+4. Run your first job search workflow in Gemini:
+
+   - Ask `"Run /scrape across my enabled portals"` to collect and deduplicate new roles.
+   - Ask `"Run /rank on my newly scraped jobs"` to score matches against your `CLAUDE.md` profile.
+   - Ask `"Run /apply for <job URL>"` (or paste a job description) to tailor, compile, and visually verify a CV and cover letter.
+
+Quick Tunnel URLs and OAuth tokens stay in memory only, and stopping the launcher shuts down `cloudflared`. For daily use without re-adding the URL after each restart, switch to Tailscale Funnel or Cloudflare Named Tunnel below.
+
+## Exposure modes
+
+Choose the mode that matches how you run Gemini:
+
+| Mode | Requirements | Permanent URL | Best for |
+| --- | --- | --- | --- |
+| Quick Tunnel (default) | `cloudflared` | No | Trying the Gemini desktop app and Gemini web with zero setup |
+| Tailscale Funnel | Free Tailscale account | Yes (`*.ts.net`) | Regular Gemini desktop app and Gemini web use without a domain |
+| Cloudflare Named Tunnel | Domain on Cloudflare and `cloudflared` | Yes (such as `mcp.example.com`) | Regular Gemini desktop app and Gemini web use on your own domain |
+| Local-only (`--local-only`) | None | Local (`127.0.0.1`) | Optional local MCP clients on the same machine (Antigravity, Gemini CLI) |
+
+### Permanent URL without a domain (Tailscale Funnel)
+
+If you do not own a domain, [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) provides a free permanent HTTPS URL (`https://<machine>.<tailnet>.ts.net`) with persistent OAuth state and no `cloudflared` dependency.
+
+1. Start Tailscale Funnel in the foreground (omit `--bg` so port `8765` closes when you stop the command):
+
+   ```bash
+   tailscale funnel 8765
+   ```
+
+2. Start `ai-job-search-mcp` in a second terminal with the HTTPS origin that Tailscale prints:
+
+   ```powershell
+   # Windows (use ./connect.sh on macOS and Linux)
+   .\connect.cmd --public-url https://<machine>.<tailnet>.ts.net
+   ```
+
+### Permanent URL with your own domain (Cloudflare Named Tunnel)
+
+If you own a domain on Cloudflare, point a dedicated subdomain (such as `mcp.example.com`) to `http://127.0.0.1:8765`. OAuth registrations and tokens persist in your OS state directory (override with `--state-dir` or `AI_JOB_SEARCH_STATE_DIR`) so Gemini stays connected across restarts.
+
+Spawn a named tunnel by name:
+
+```powershell
+.\connect.cmd --public-url https://mcp.example.com --tunnel-name my-job-mcp
+```
+
+Or pass a Cloudflare Tunnel token through an environment variable (never on the command line):
+
+```powershell
+$env:AI_JOB_SEARCH_TUNNEL_TOKEN = "<your-tunnel-token>"
+.\connect.cmd --public-url https://mcp.example.com
+```
+
+You can also pass `--tunnel-token-env MY_VAR` or `--tunnel-token-file C:\path\to\token.txt`. If you run `cloudflared` separately as a service, pass only `--public-url https://mcp.example.com`.
+
+Matching environment variables: `AI_JOB_SEARCH_PUBLIC_URL`, `AI_JOB_SEARCH_TUNNEL_NAME`, `AI_JOB_SEARCH_TUNNEL_TOKEN`, `AI_JOB_SEARCH_TUNNEL_TOKEN_FILE`, and `AI_JOB_SEARCH_STATE_DIR`.
+
+### Optional local-only mode (Antigravity and Gemini CLI)
+
+If you want to connect a local MCP client on the same machine instead of the Gemini desktop app or Gemini web, pass `--local-only` (or set `AI_JOB_SEARCH_LOCAL_ONLY=1`). This mode skips `cloudflared` and OAuth and serves plain loopback HTTP at `http://127.0.0.1:8765/mcp`.
+
+```powershell
+.\connect.cmd --local-only
+```
+
+```json
+{
+	"mcpServers": {
+		"ai-job-search": {
+			"transport": "StreamableHTTP",
+			"url": "http://127.0.0.1:8765/mcp"
+		}
+	}
+}
+```
+
+## Workflows and tools
+
+The server exposes 7 workflow prompts, 3 MCP resources, and 21 tools mapped directly to upstream `ai-job-search` commands.
+
+| Workflow prompt | What it runs |
+| --- | --- |
+| `scrape` | Discovers enabled portals, runs batched deduplicated searches, and stores hits in `job_scraper/seen_jobs.json`. |
+| `rank` | Sweeps expired deadlines, selects unscored entries, and persists match scores. |
+| `apply` | Sanitizes a job posting, writes tailored LaTeX for your CV and cover letter, compiles PDFs, runs layout and ATS checks, and returns rendered page images. |
+| `interview` | Loads your application archive and company research to prepare interview materials. |
+| `outcome` | Updates `job_search_tracker.csv` and appends outcome history to `documents/applications/<slug>/outcome.md`. |
+| `upskill` | Analyzes recurring skill gaps from tracked roles and generates learning plans. |
+| `html-report` | Generates the HTML job search summary report via `tools/html_report.py`. |
+
+Exposed MCP resources:
+
+- `workflow://{command}` returns the canonical markdown specification for a workflow command.
+- `profile://claude-md` returns your candidate profile and preferences from `CLAUDE.md`.
+- `profile://skill/{filename}` returns a specific file from `.claude/skills/job-application-assistant/`.
+
+<details>
+<summary>Full tool reference (21 tools)</summary>
+
+| Tool | Purpose |
+| --- | --- |
+| `get_workflow_spec` | Return the canonical markdown spec for a workflow command (auto-including sibling files such as `search-queries.md` for `/scrape`). |
+| `get_candidate_profile` | Return `CLAUDE.md` and a manifest of `.claude/skills/job-application-assistant/*.md` files. |
+| `list_portals` | Discover installed portal CLIs, `enabled` flags, documented flags, and Bun availability. |
+| `run_portal_search` | Run a portal CLI `search --format json` with validated `extra_flags` and optional deduplication. |
+| `run_portal_search_batch` | Run multiple portal CLI searches concurrently with per-portal rate caps and pooled deduplication. |
+| `run_portal_detail` | Run a portal CLI `detail --format json` and sanitize text fields through `tools/posting_guard.py`. |
+| `scrape_state_store` | Persist enriched scrape hits to `job_scraper/seen_jobs.json` via `tools/scrape_state.py`. |
+| `fetch_and_guard_posting` | Run `tools/fetch_page.py` into a temporary directory and pipe the result through `tools/posting_guard.py`. |
+| `guard_posting_text` | Sanitize pasted posting text through `tools/posting_guard.py` with optional counts-only archive. |
+| `rank_candidates` | Select eligible scraped entries for scoring via `tools/rank_state.py candidates`. |
+| `rank_sweep` | Run deadline expiry sweeps via `tools/rank_state.py sweep`. |
+| `rank_apply` | Persist scoring results to `job_scraper/seen_jobs.json` via `tools/rank_state.py apply`. |
+| `write_application_tex` | Normalize the application slug and write `cv/main_<slug>.tex` or `cover_letters/cover_<slug>.tex`. |
+| `compile_and_verify_pdf` | Compile with `lualatex` or `xelatex`, run `verify_pdf.py` and `verify_layout.py`, extract ATS text, return page PNGs as `ImageContent`, and remove auxiliary files on success. |
+| `tracker_list` | Read `job_search_tracker.csv` via `csv.DictReader` with optional status and company filters. |
+| `tracker_upsert` | Update an open row or append a new row, migrate missing `deadline` headers, preserve unknown columns, and sanitize values. |
+| `append_outcome` | Create or update `documents/applications/<slug>/outcome.md` using the archive status enum without overwriting history. |
+| `generate_html_report` | Run `tools/html_report.py` and return the output path and summary line. |
+| `list_workspace_files` | List entries in a workspace directory while hiding `.env*` files. |
+| `read_workspace_file` | Read text files inside the workspace, extract PDF text under `documents/`, and auto-guard `documents/postings/`. |
+| `write_workspace_file` | Write files inside allowed user data directories (`cv/`, `cover_letters/`, `documents/applications/`, `company_research/`, `upskill/`, `reports/`, `gmail_sync/`). |
+
+</details>
+
+## Security and privacy
+
+`ai-job-search-mcp` enforces local safety boundaries before any remote Gemini call touches your files:
+
+- **Loopback bind only.** The HTTP server binds only to `127.0.0.1`, `localhost`, or `::1` and rejects non-loopback `--host` values. Public access goes only through your outbound HTTPS tunnel.
+- **Mandatory OAuth 2.1 on public origins.** Whenever a public origin is active, `/mcp` rejects unauthenticated requests with HTTP `401` and an RFC 9728 `WWW-Authenticate` challenge. Tokens require PKCE, RFC 8707 audience binding to the `/mcp` resource URL, and consent approval with the terminal approval code (locked out after 5 failed attempts). Pre-registered credentials allow only official Google OAuth redirect URIs plus explicit `--oauth-redirect-uri` entries.
+- **DNS rebinding protection.** The server checks the HTTP `Host` header against loopback hosts plus the active public origin and rejects unexpected hosts with HTTP `421`.
+- **Workspace path confinement.** Every file tool resolves paths inside the target workspace and verifies identity with `os.path.samefile` to block `..` traversal, case-variant bypasses, and escaping symlinks.
+- **Secret denylist.** Reads and writes to `.env`, `.env.*`, `~/.ssh`, `~/.aws`, and `~/.gnupg` fail with `SecurityError`.
+- **Protected upstream paths.** Writes to `.claude/`, `.agents/`, `.github/`, `tools/`, `node_modules/`, `salary_lookup.py`, `bunfig.toml`, and `.npmrc` fail unless `--allow-framework-edits` is set. Writes to `CLAUDE.md` fail unless `--allow-profile-edits` is set.
+- **Structured state protection.** `write_workspace_file` blocks direct writes to `job_search_tracker.csv`, `job_scraper/seen_jobs.json`, and `documents/applications/*/outcome.md`. Use `tracker_upsert`, `scrape_state_store`, `rank_apply`, and `append_outcome` instead.
+- **Mandatory posting integrity gate.** `fetch_and_guard_posting`, `guard_posting_text`, `run_portal_detail`, and reads under `documents/postings/` pass untrusted job postings through `tools/posting_guard.py`. Archived `job_posting.md` files store cleaned text and integer finding counts only, never removed excerpts.
+- **Subprocess safety.** External commands run with argument arrays (`shell=False`) and explicit timeouts. Cloudflare tunnel tokens pass through the child environment, never in command arguments. `lualatex` and `xelatex` run with `-interaction=nonstopmode` and `-no-shell-escape`.
+
+## Diagnostics and workspace resolution
+
+Validate your target workspace and dependencies without starting the server:
+
+```bash
+./connect.sh --check
+./connect.sh --local-only --check
+```
+
+The server resolves your `ai-job-search` workspace in this order:
+
+1. `--root <path>`
+2. `AI_JOB_SEARCH_ROOT`
+3. Current working directory and its parent directories
+4. Nearby sibling or home `ai-job-search` directories
+
+Set `AI_JOB_SEARCH_REINSTALL=1` to force reinstalling `.venv`. Check server health at `http://127.0.0.1:8765/healthz`, which returns `{"status": "ok"}`.
+
+## Development and tests
+
+Run the test suite with `pytest`:
+
+```powershell
+# Windows
+.venv\Scripts\python.exe -m pytest -v
+```
+
+```bash
+# macOS and Linux
+.venv/bin/python -m pytest -v
+```
+
+## Credits and disclaimer
+
+Built as an independent sidecar MCP server for [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search).
+
+This project is not affiliated with or endorsed by Google. Gemini, Antigravity, and Google AI are trademarks of Google LLC.
+
+Released under the [MIT License](LICENSE).

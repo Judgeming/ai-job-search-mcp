@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets and config
+.env
+.env.*
+config.json
+
+# Local design docs
+docs/
+GLOSSARY.md
+
+# OS files
+.DS_Store
+Thumbs.db
