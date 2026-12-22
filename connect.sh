@@ -22,11 +22,11 @@ if command -v uv >/dev/null 2>&1; then
   uv pip install --python "$VENV_PY" -e "$REPO_DIR"
 else
   if ! command -v python3 >/dev/null 2>&1; then
-    echo "ERROR: Python 3.10 or newer (or uv) is required to run connect." >&2
+    echo "ERROR: Python 3.11 or newer (or uv) is required to run connect." >&2
     exit 1
   fi
-  if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1; then
-    echo "ERROR: Python 3.10 or newer is required." >&2
+  if ! python3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+    echo "ERROR: Python 3.11 or newer is required." >&2
     exit 1
   fi
   if [[ ! -x "$VENV_PY" ]]; then

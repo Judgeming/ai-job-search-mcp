@@ -1,7 +1,7 @@
 # ai-job-search-mcp
 
 [![CI](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-purple.svg)](https://modelcontextprotocol.io/)
 [![Upstream: ai-job-search](https://img.shields.io/badge/upstream-ai--job--search-black.svg)](https://github.com/ai-job-search-dev/ai-job-search)
@@ -38,7 +38,7 @@ Persistent OAuth state for permanent URL modes lives outside your workspace in y
 
 Install the following before you start the server:
 
-- Python 3.10 or newer (or `uv`)
+- Python 3.11 or newer (or `uv`)
 - A local checkout of [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search)
 - `cloudflared` for Quick Tunnel and Cloudflare Named Tunnel modes (`winget install Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS). You can skip `cloudflared` when you use Tailscale Funnel or `--local-only`.
 - `bun` for portal search CLIs
