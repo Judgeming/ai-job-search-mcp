@@ -84,7 +84,7 @@ Follow these steps to connect the Gemini desktop app or Gemini web in a few minu
    ./connect.sh
    ```
 
-   > **Using `uvx` or `pip` instead of cloning:** Once published on PyPI, you can run directly without cloning this repository:
+   > **Using `uvx` or `pip` instead of cloning:** Run directly via uvx without cloning this repository:
    > ```bash
    > uvx ai-job-search-mcp --root /path/to/ai-job-search
    > ```
