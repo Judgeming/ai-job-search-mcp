@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-job-search-mcp"
 version = "0.1.0"
-description = "Authenticated MCP sidecar server connecting Gemini desktop/web, Claude Desktop, and other MCP clients to a local ai-job-search workspace."
+description = "Authenticated MCP server connecting the Gemini desktop app and Gemini web to a local ai-job-search workspace using your Google AI subscription."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
@@ -32,6 +32,7 @@ keywords = [
     "mcp-server",
     "model-context-protocol",
     "gemini",
+    "google-ai",
     "ai-job-search",
     "claude-code",
     "antigravity",
