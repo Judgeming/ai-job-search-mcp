@@ -13,6 +13,7 @@ Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-
 [Quickstart](#quickstart) · [Why MCP vs. Coding Agents](#why-gemini-mcp-instead-of-a-coding-agent) · [Exposure Modes](#exposure-modes) · [Workflows & Tools](#workflows-and-tools) · [Security](#security-and-privacy)
 
 <!-- Demo video/GIF: paste your GitHub-hosted MP4/GIF URL here once recorded -->
+[<img width="1200" height="434" alt="Code_Generated_Image" src="https://github.com/user-attachments/assets/f7741fd0-e30a-4040-9f37-241afdffc7d6" />](https://github.com/user-attachments/assets/0a0021ef-d405-466d-9b2c-c7e3b835891f)
 
 ## Why this exists
 
