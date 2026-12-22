@@ -3,7 +3,7 @@
 [![CI](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![MCP: Streamable HTTP](https://img.shields.io/badge/MCP-Streamable%20HTTP-purple.svg)](https://modelcontextprotocol.io/)
+[![MCP: Streamable HTTP | stdio](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%7C%20stdio-purple.svg)](https://modelcontextprotocol.io/)
 [![Upstream: ai-job-search](https://img.shields.io/badge/upstream-ai--job--search-black.svg)](https://github.com/ai-job-search-dev/ai-job-search)
 
 Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your Google AI subscription, and save your Antigravity usage for coding.
@@ -19,7 +19,7 @@ Key properties of this design:
 - **Save Antigravity usage.** Offload prompt-heavy job discovery, ranking, CV tailoring, and interview prep to the Gemini desktop app and Gemini web under your Google AI subscription.
 - **Keep personal data local.** No CVs, cover letters, tracker rows, or secrets live in this repository. All job search state stays inside your local `ai-job-search` workspace.
 - **Zero edits to upstream.** This server runs as an independent sidecar package and calls upstream `tools/*.py` scripts and Bun portal CLIs as subprocesses, so upstream merges stay clean.
-- **Optional local client support.** Pass `--local-only` if you still want unauthenticated loopback HTTP for local MCP clients such as Antigravity or Gemini CLI.
+- **Optional local and gateway support.** Pass `--local-only` for unauthenticated loopback HTTP, or `--stdio` to run directly over stdio with [Supergateway](https://github.com/supercorp-ai/supergateway) and stdio MCP clients.
 
 ## How it works
 
@@ -40,7 +40,7 @@ Install the following before you start the server:
 
 - Python 3.11 or newer (or `uv`)
 - A local checkout of [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search)
-- `cloudflared` for Quick Tunnel and Cloudflare Named Tunnel modes (`winget install Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS). You can skip `cloudflared` when you use Tailscale Funnel or `--local-only`.
+- `cloudflared` for Quick Tunnel and Cloudflare Named Tunnel modes (`winget install Cloudflare.cloudflared` on Windows, `brew install cloudflared` on macOS). You can skip `cloudflared` when you use Tailscale Funnel, `--local-only`, or `--stdio`.
 - `bun` for portal search CLIs
 - `lualatex` and `xelatex` for compiling CV and cover letter PDFs
 - Optional: Poppler `pdftotext` with `-bbox` support for `tools/verify_layout.py` (when missing, layout checks report `skipped`)
@@ -99,6 +99,7 @@ Choose the mode that matches how you run Gemini:
 | Tailscale Funnel | Free Tailscale account | Yes (`*.ts.net`) | Regular Gemini desktop app and Gemini web use without a domain |
 | Cloudflare Named Tunnel | Domain on Cloudflare and `cloudflared` | Yes (such as `mcp.example.com`) | Regular Gemini desktop app and Gemini web use on your own domain |
 | Local-only (`--local-only`) | None | Local (`127.0.0.1`) | Optional local MCP clients on the same machine (Antigravity, Gemini CLI) |
+| Stdio (`--stdio`) | None | N/A (stdio) | Running behind [Supergateway](https://github.com/supercorp-ai/supergateway) or inside stdio MCP clients |
 
 ### Permanent URL without a domain (Tailscale Funnel)
 
@@ -155,6 +156,74 @@ If you want to connect a local MCP client on the same machine instead of the Gem
 		}
 	}
 }
+```
+
+### Using with Supergateway
+
+`ai-job-search-mcp` supports [Supergateway](https://github.com/supercorp-ai/supergateway) in both directions: running `ai-job-search-mcp` in `--stdio` mode behind Supergateway, or bridging `ai-job-search-mcp`'s Streamable HTTP server through Supergateway.
+
+Both `./connect.sh` and `connect.cmd` redirect virtual environment bootstrap output to `stderr`, so `stdout` stays clean for MCP JSON-RPC frames when launched with `--stdio` (or `AI_JOB_SEARCH_STDIO=1`).
+
+#### Expose `--stdio` over Streamable HTTP, SSE, or WebSockets
+
+Run `ai-job-search-mcp --stdio` behind Supergateway (replace `./connect.sh` with `.\connect.cmd` on Windows, or use the installed `ai-job-search-mcp` binary directly):
+
+```bash
+# Streamable HTTP (stateful, loopback-only, with live server health check)
+npx -y supergateway \
+  --stdio "./connect.sh --stdio --root /path/to/ai-job-search" \
+  --outputTransport streamableHttp --stateful \
+  --host 127.0.0.1 --port 8000 \
+  --healthEndpoint /healthz --healthCheck server
+
+# SSE
+npx -y supergateway \
+  --stdio "./connect.sh --stdio --root /path/to/ai-job-search" \
+  --outputTransport sse \
+  --host 127.0.0.1 --port 8000
+```
+
+If anything outside this machine can reach the Supergateway port, keep `--host 127.0.0.1` behind a reverse proxy or tunnel and protect it with Supergateway's `--apiKey` or `--jwtIssuer`.
+
+#### Multi-server Supergateway config (`--config`)
+
+Add `ai-job-search-mcp` alongside your other MCP servers in a Supergateway `servers.json` file:
+
+```json
+{
+	"host": "127.0.0.1",
+	"port": 8000,
+	"mcpServers": {
+		"ai-job-search": {
+			"command": "/path/to/ai-job-search-mcp/connect.sh",
+			"args": ["--stdio", "--root", "/path/to/ai-job-search"],
+			"outputTransport": "streamableHttp",
+			"stateful": true,
+			"processSharing": "sequential",
+			"healthEndpoint": "/healthz",
+			"healthCheck": "server"
+		}
+	}
+}
+```
+
+Validate and start the gateway:
+
+```bash
+npx -y supergateway --config servers.json --checkConfig
+npx -y supergateway --config servers.json
+```
+
+#### Bridge Streamable HTTP to stdio clients
+
+If `ai-job-search-mcp` is already running over Streamable HTTP, use Supergateway to connect stdio-only clients (such as Claude Desktop):
+
+```bash
+# Local-only server (./connect.sh --local-only)
+npx -y supergateway --streamableHttp http://127.0.0.1:8765/mcp
+
+# Authenticated remote server (--public-url or Quick Tunnel; uses OAuth 2.1 DCR + PKCE)
+npx -y supergateway --streamableHttp https://mcp.example.com/mcp --oauth
 ```
 
 ## Workflows and tools
@@ -227,6 +296,7 @@ Validate your target workspace and dependencies without starting the server:
 ```bash
 ./connect.sh --check
 ./connect.sh --local-only --check
+./connect.sh --stdio --check
 ```
 
 The server resolves your `ai-job-search` workspace in this order:

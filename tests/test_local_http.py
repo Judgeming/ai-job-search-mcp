@@ -124,6 +124,7 @@ def test_cli_check_and_run(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     for env_key in (
+        "AI_JOB_SEARCH_STDIO",
         "AI_JOB_SEARCH_LOCAL_ONLY",
         "AI_JOB_SEARCH_PUBLIC_URL",
         "AI_JOB_SEARCH_TUNNEL_NAME",
@@ -149,6 +150,23 @@ def test_cli_check_and_run(
     assert rc_local_check == 0
     assert seen_check_kwargs[-1]["cloudflared_required"] is False
     capsys.readouterr()
+
+    rc_stdio_check = cli.main(["--root", str(workspace_config.root), "--stdio", "--check"])
+    assert rc_stdio_check == 0
+    assert seen_check_kwargs[-1]["cloudflared_required"] is False
+    capsys.readouterr()
+
+    stdio_calls: list[str] = []
+
+    class _FakeMCPServer:
+        def run(self, *, transport: str) -> None:
+            stdio_calls.append(transport)
+
+    monkeypatch.setattr(cli, "create_mcp_server", lambda _cfg: _FakeMCPServer())
+    rc_stdio = cli.main(["--root", str(workspace_config.root), "--stdio"])
+    assert rc_stdio == 0
+    assert stdio_calls == ["stdio"]
+    assert capsys.readouterr().out == ""
 
     monkeypatch.setattr(cli, "check_dependencies", lambda **_kw: [("bun", True, False, "not found")])
     rc_missing = cli.main(["--root", str(workspace_config.root), "--check"])

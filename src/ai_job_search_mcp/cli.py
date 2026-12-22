@@ -10,10 +10,11 @@ import sys
 import uvicorn
 
 from .config import build_workspace_config
-from .exposure import LocalOnlyMode, NamedPublicMode, QuickTunnelMode, resolve_exposure_mode
+from .exposure import LocalOnlyMode, NamedPublicMode, QuickTunnelMode, StdioMode, resolve_exposure_mode
 from .http_app import create_http_app, validate_loopback_host
 from .models import SecurityError, ToolExecutionError, ValidationError
 from .oauth import LocalOAuthProvider
+from .server import create_mcp_server
 from .tunnel import find_cloudflared, start_named_tunnel, start_quick_tunnel
 
 
@@ -95,7 +96,7 @@ def _print_authenticated_summary(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ai-job-search-mcp",
-        description="Authenticated Streamable HTTP MCP server for Gemini Web and local MCP clients.",
+        description="MCP server for ai-job-search supporting Streamable HTTP (with OAuth 2.1) and stdio (for Supergateway and local clients).",
     )
     parser.add_argument("--root", default=None, help="Path to the ai-job-search workspace.")
     parser.add_argument(
@@ -114,6 +115,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=8765,
         help="Loopback bind port (default: 8765).",
+    )
+    parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="Run over stdio instead of HTTP (for Supergateway or stdio MCP clients; or set AI_JOB_SEARCH_STDIO=1).",
     )
     parser.add_argument(
         "--local-only",
@@ -186,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_profile_edits=args.allow_profile_edits,
         )
         mode = resolve_exposure_mode(
+            stdio=args.stdio,
             local_only=args.local_only,
             public_url=args.public_url,
             tunnel_name=args.tunnel_name,
@@ -212,6 +219,11 @@ def main(argv: list[str] | None = None) -> int:
                     missing_required = True
                 print(f"  [{marker:8s}] {name:20s} {detail}")
             return 1 if missing_required else 0
+
+        if isinstance(mode, StdioMode):
+            mcp = create_mcp_server(config)
+            mcp.run(transport="stdio")
+            return 0
 
         validate_loopback_host(args.host)
         local_base_url = _format_base_url(args.host, args.port)

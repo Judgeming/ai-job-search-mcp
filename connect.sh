@@ -17,9 +17,9 @@ fi
 
 if command -v uv >/dev/null 2>&1; then
   if [[ ! -x "$VENV_PY" ]]; then
-    uv venv "$VENV_DIR"
+    uv venv "$VENV_DIR" >&2
   fi
-  uv pip install --python "$VENV_PY" -e "$REPO_DIR"
+  uv pip install --python "$VENV_PY" -e "$REPO_DIR" >&2
 else
   if ! command -v python3 >/dev/null 2>&1; then
     echo "ERROR: Python 3.11 or newer (or uv) is required to run connect." >&2
@@ -30,9 +30,9 @@ else
     exit 1
   fi
   if [[ ! -x "$VENV_PY" ]]; then
-    python3 -m venv "$VENV_DIR"
+    python3 -m venv "$VENV_DIR" >&2
   fi
-  "$VENV_PY" -m pip install -e "$REPO_DIR"
+  "$VENV_PY" -m pip install -e "$REPO_DIR" >&2
 fi
 
 if [[ -x "$VENV_BIN" ]]; then
