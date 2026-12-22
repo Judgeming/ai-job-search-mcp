@@ -16,6 +16,8 @@ keywords = [
     "antigravity",
     "job-search",
     "cloudflare-tunnel",
+    "stdio",
+    "supergateway",
 ]
 dependencies = [
     "mcp>=2.4.0",

@@ -20,6 +20,7 @@ from ai_job_search_mcp.exposure import (
     NamedPublicMode,
     PublicOrigin,
     QuickTunnelMode,
+    StdioMode,
     default_state_file,
     resolve_exposure_mode,
 )
@@ -98,6 +99,8 @@ def test_public_origin_parse_and_normalization() -> None:
 
 def test_resolve_exposure_mode_defaults_and_conflicts(tmp_path: Path) -> None:
     assert resolve_exposure_mode(env={}) == QuickTunnelMode()
+    assert resolve_exposure_mode(stdio=True, env={}) == StdioMode()
+    assert resolve_exposure_mode(env={"AI_JOB_SEARCH_STDIO": "true"}) == StdioMode()
     assert resolve_exposure_mode(local_only=True, env={}) == LocalOnlyMode()
     assert resolve_exposure_mode(env={"AI_JOB_SEARCH_LOCAL_ONLY": "true"}) == LocalOnlyMode()
 
@@ -122,6 +125,16 @@ def test_resolve_exposure_mode_defaults_and_conflicts(tmp_path: Path) -> None:
     assert with_env_token.tunnel_token == "secret-token"
     assert with_env_token.state_file == tmp_path / "oauth_mcp.confibay.com.json"
 
+    with pytest.raises(ValidationError):
+        resolve_exposure_mode(stdio=True, local_only=True, env={})
+    with pytest.raises(ValidationError):
+        resolve_exposure_mode(stdio=True, public_url="https://mcp.confibay.com", env={})
+    with pytest.raises(ValidationError):
+        resolve_exposure_mode(stdio=True, tunnel_name="t1", env={})
+    with pytest.raises(ValidationError):
+        resolve_exposure_mode(stdio=True, tunnel_token_env="CF_TOKEN", env={"CF_TOKEN": "x"})
+    with pytest.raises(ValidationError):
+        resolve_exposure_mode(stdio=True, tunnel_token_file=tmp_path / "tok", env={})
     with pytest.raises(ValidationError):
         resolve_exposure_mode(local_only=True, public_url="https://mcp.confibay.com", env={})
     with pytest.raises(ValidationError):
@@ -378,7 +391,7 @@ def test_oauth_consent_gate_errors_deny_and_lockout(
         assert after_lock.status_code == 400
 
 
-@pytest.mark.parametrize("auth_method", ["dcr", "pre_post", "pre_basic"])
+@pytest.mark.parametrize("auth_method", ["dcr", "dcr_public", "pre_post", "pre_basic"])
 def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
     workspace_config: WorkspaceConfig,
     auth_method: str,
@@ -388,6 +401,7 @@ def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
     app = create_http_app(workspace_config, host="127.0.0.1", public_origin=origin, oauth_provider=provider)
 
     with TestClient(app, base_url=origin.origin) as client:
+        client_secret: str | None
         if auth_method == "dcr":
             redirect_uri = "https://oauth-redirect.googleusercontent.com/r/dcr-client"
             reg = client.post(
@@ -404,6 +418,22 @@ def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
             reg_data = reg.json()
             client_id = reg_data["client_id"]
             client_secret = reg_data["client_secret"]
+        elif auth_method == "dcr_public":
+            redirect_uri = "http://localhost:54321/callback"
+            reg = client.post(
+                "/register",
+                json={
+                    "client_name": "supergateway",
+                    "redirect_uris": [redirect_uri],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+            )
+            assert reg.status_code == 201
+            reg_data = reg.json()
+            client_id = reg_data["client_id"]
+            client_secret = None
         else:
             redirect_uri = "https://vertexaisearch.cloud.google.com/oauth-redirect"
             client_id = provider.client_id
@@ -450,7 +480,8 @@ def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
             token_headers["Authorization"] = f"Basic {encoded}"
         else:
             token_data["client_id"] = client_id
-            token_data["client_secret"] = client_secret
+            if client_secret is not None:
+                token_data["client_secret"] = client_secret
 
         token_resp = client.post("/token", data=token_data, headers=token_headers)
         assert token_resp.status_code == 200
@@ -477,7 +508,8 @@ def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
         }
         if auth_method != "pre_basic":
             refresh_data["client_id"] = client_id
-            refresh_data["client_secret"] = client_secret
+            if client_secret is not None:
+                refresh_data["client_secret"] = client_secret
 
         refreshed = client.post("/token", data=refresh_data, headers=token_headers)
         assert refreshed.status_code == 200
@@ -499,7 +531,8 @@ def test_oauth_full_pkce_flow_refresh_and_mcp_initialize(
         revoke_data: dict[str, str] = {"token": new_tokens["access_token"]}
         if auth_method != "pre_basic":
             revoke_data["client_id"] = client_id
-            revoke_data["client_secret"] = client_secret
+            if client_secret is not None:
+                revoke_data["client_secret"] = client_secret
         revoked = client.post("/revoke", data=revoke_data, headers=token_headers)
         assert revoked.status_code == 200
 

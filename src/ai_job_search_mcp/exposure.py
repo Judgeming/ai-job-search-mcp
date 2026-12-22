@@ -110,7 +110,12 @@ class LocalOnlyMode:
     pass
 
 
-ExposureMode: TypeAlias = QuickTunnelMode | NamedPublicMode | LocalOnlyMode
+@dataclass(frozen=True)
+class StdioMode:
+    pass
+
+
+ExposureMode: TypeAlias = QuickTunnelMode | NamedPublicMode | LocalOnlyMode | StdioMode
 
 
 def default_state_file(
@@ -161,6 +166,7 @@ def _clean_optional(value: str | Path | None) -> str | None:
 
 def resolve_exposure_mode(
     *,
+    stdio: bool = False,
     local_only: bool = False,
     public_url: str | None = None,
     tunnel_name: str | None = None,
@@ -171,6 +177,10 @@ def resolve_exposure_mode(
     env: Mapping[str, str] | None = None,
 ) -> ExposureMode:
     environ = os.environ if env is None else env
+    effective_stdio = stdio or _parse_env_bool(
+        environ.get("AI_JOB_SEARCH_STDIO"),
+        name="AI_JOB_SEARCH_STDIO",
+    )
     effective_local_only = local_only or _parse_env_bool(
         environ.get("AI_JOB_SEARCH_LOCAL_ONLY"),
         name="AI_JOB_SEARCH_LOCAL_ONLY",
@@ -188,6 +198,22 @@ def resolve_exposure_mode(
     )
     default_env_token = _clean_optional(environ.get("AI_JOB_SEARCH_TUNNEL_TOKEN"))
     has_token_source = effective_token_env is not None or default_env_token is not None
+
+    if effective_stdio:
+        if any(
+            (
+                effective_local_only,
+                effective_public_url,
+                effective_tunnel_name,
+                has_token_source,
+                effective_token_file,
+            )
+        ):
+            raise ValidationError(
+                "--stdio cannot be combined with --local-only, --public-url, --tunnel-name, "
+                "--tunnel-token-env, or --tunnel-token-file."
+            )
+        return StdioMode()
 
     if effective_local_only:
         if any(

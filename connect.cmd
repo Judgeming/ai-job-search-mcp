@@ -15,10 +15,10 @@ if not "%AI_JOB_SEARCH_REINSTALL%"=="1" if exist "%VENV_PY%" (
 where uv >nul 2>nul
 if not errorlevel 1 (
     if not exist "%VENV_PY%" (
-        uv venv "%VENV_DIR%"
+        uv venv "%VENV_DIR%" 1>&2
         if errorlevel 1 goto fail
     )
-    uv pip install --python "%VENV_PY%" -e "%REPO_DIR%"
+    uv pip install --python "%VENV_PY%" -e "%REPO_DIR%" 1>&2
     if errorlevel 1 goto fail
     goto run_connect
 )
@@ -38,10 +38,10 @@ goto maybe_pause
 
 :found_python
 if not exist "%VENV_PY%" (
-    %BOOTSTRAP_PY% -m venv "%VENV_DIR%"
+    %BOOTSTRAP_PY% -m venv "%VENV_DIR%" 1>&2
     if errorlevel 1 goto fail
 )
-"%VENV_PY%" -m pip install -e "%REPO_DIR%"
+"%VENV_PY%" -m pip install -e "%REPO_DIR%" 1>&2
 if errorlevel 1 goto fail
 
 :run_connect

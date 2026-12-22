@@ -121,3 +121,87 @@ async def test_mcp_server_call_tool_round_trip(
     tracker_data = json.loads(tracker_res.content[0].text)
     assert tracker_data["exists"] is False
     assert "deadline" in tracker_data["columns"]
+
+
+def test_mcp_server_stdio_subprocess_round_trip(workspace_config: WorkspaceConfig) -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ai_job_search_mcp", "--stdio", "--root", str(workspace_config.root)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    def _send(payload: dict[str, object]) -> None:
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+
+    def _recv() -> dict[str, object]:
+        line = proc.stdout.readline()
+        assert line, f"Unexpected EOF from stdio server. stderr={proc.stderr.read()!r}"
+        return json.loads(line)
+
+    try:
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest-stdio", "version": "1.0"},
+                },
+            }
+        )
+        init_resp = _recv()
+        assert init_resp["id"] == 1
+        assert init_resp["result"]["serverInfo"]["name"] == "ai-job-search-mcp"
+
+        _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        _send({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+        ping_resp = _recv()
+        assert ping_resp["id"] == 2
+        assert ping_resp["result"] == {}
+
+        _send({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+        tools_resp = _recv()
+        assert tools_resp["id"] == 3
+        tool_names = {tool["name"] for tool in tools_resp["result"]["tools"]}
+        assert tool_names == EXPECTED_TOOLS
+
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "tracker_list", "arguments": {}},
+            }
+        )
+        call_resp = _recv()
+        assert call_resp["id"] == 4
+        tracker_payload = json.loads(call_resp["result"]["content"][0]["text"])
+        assert tracker_payload["exists"] is False
+        assert "deadline" in tracker_payload["columns"]
+
+        proc.stdin.close()
+        stderr_out = proc.stderr.read()
+        rc = proc.wait(timeout=15)
+        assert rc == 0, stderr_out
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
