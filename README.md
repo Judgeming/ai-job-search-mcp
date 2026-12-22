@@ -1,25 +1,39 @@
 # ai-job-search-mcp
 
+<!-- mcp-name: io.github.Judgeming/ai-job-search-mcp -->
+
 [![CI](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Judgeming/ai-job-search-mcp/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![MCP: Streamable HTTP | stdio](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%7C%20stdio-purple.svg)](https://modelcontextprotocol.io/)
 [![Upstream: ai-job-search](https://img.shields.io/badge/upstream-ai--job--search-black.svg)](https://github.com/ai-job-search-dev/ai-job-search)
 
-Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your Google AI subscription, and save your Antigravity usage for coding.
+Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your **Google AI Pro or Google AI Ultra** usage—save your Claude Code, Antigravity, and coding-agent quota for engineering while keeping every CV, tracker row, and upstream file local and untouched.
+
+[Quickstart](#quickstart) · [Why MCP vs. Coding Agents](#why-gemini-mcp-instead-of-a-coding-agent) · [Exposure Modes](#exposure-modes) · [Workflows & Tools](#workflows-and-tools) · [Security](#security-and-privacy)
+
+<!-- Demo video/GIF: paste your GitHub-hosted MP4/GIF URL here once recorded -->
 
 ## Why this exists
 
-Job search workflows in `ai-job-search` send long job postings, full candidate profiles, portal JSON results, and LaTeX source files on every turn. Running `/scrape`, `/rank`, `/apply`, `/interview`, and `/upskill` inside Antigravity spends Antigravity quota that you may prefer to keep for software engineering.
+Upstream `ai-job-search` already supports coding agents (Claude Code, Codex, Antigravity, Gemini CLI), but job search workflows send long job postings, full candidate profiles, portal JSON results, and LaTeX source files on every turn—rapidly burning coding-agent quota.
 
-If you have a Google AI subscription, such as Google AI Pro or Google AI Ultra, your plan includes separate usage in the Gemini desktop app and Gemini web. `ai-job-search-mcp` exposes your local `ai-job-search` checkout to those Gemini clients over an authenticated Model Context Protocol (MCP) connection.
+If you have a **Google AI Pro** or **Google AI Ultra** subscription, your plan includes separate usage in the **Gemini desktop app and Gemini web**, which cannot access local files or CLIs directly. `ai-job-search-mcp` bridges your local `ai-job-search` checkout to Gemini over an authenticated Model Context Protocol (MCP) tunnel:
 
-Key properties of this design:
-
-- **Save Antigravity usage.** Offload prompt-heavy job discovery, ranking, CV tailoring, and interview prep to the Gemini desktop app and Gemini web under your Google AI subscription.
+- **Use your Gemini web & desktop usage.** Offload prompt-heavy `/scrape`, `/rank`, `/apply`, `/interview`, and `/upskill` turns onto your Google AI subscription instead of paying separately for Claude Code or burning Antigravity / coding-agent quota.
 - **Keep personal data local.** No CVs, cover letters, tracker rows, or secrets live in this repository. All job search state stays inside your local `ai-job-search` workspace.
-- **Zero edits to upstream.** This server runs as an independent sidecar package and calls upstream `tools/*.py` scripts and Bun portal CLIs as subprocesses, so upstream merges stay clean.
-- **Optional local and gateway support.** Pass `--local-only` for unauthenticated loopback HTTP, or `--stdio` to run directly over stdio with [Supergateway](https://github.com/supercorp-ai/supergateway) and stdio MCP clients.
+- **Zero edits to upstream.** Runs as an independent sidecar package calling upstream `tools/*.py` scripts and Bun portal CLIs as subprocesses, so pulling upstream improvements never causes merge conflicts.
+- **No auto-submission.** Like upstream `ai-job-search`, this server stops short of filling forms or submitting applications on your behalf—you review every compiled PDF and send it yourself.
+- **Optional local & gateway modes.** Also supports `--local-only` loopback HTTP and `--stdio` (for [Supergateway](https://github.com/supercorp-ai/supergateway) or local stdio MCP clients) when needed.
+
+### Why Gemini MCP instead of a coding agent?
+
+| | Coding agents / forked ports | `ai-job-search-mcp` (Gemini sidecar) |
+| --- | --- | --- |
+| **Quota used** | Spends Claude Code, Antigravity, or API coding quota | Uses your **Google AI Pro / Ultra** usage in **Gemini web & desktop** |
+| **Upstream `ai-job-search` updates** | Forked ports require rebases and manual merges | Clean `git pull` on upstream—zero files modified in your checkout |
+| **Remote access security** | Runs locally inside a coding CLI | Loopback-only HTTP, OAuth 2.1 + PKCE, 8-char terminal consent code, DNS rebinding protection, and path confinement |
+| **Personal data hygiene** | Easy to commit CVs or `CLAUDE.md` to a public fork by mistake | Server repo holds zero profile or application data |
 
 ## How it works
 
@@ -69,6 +83,11 @@ Follow these steps to connect the Gemini desktop app or Gemini web in a few minu
    ./connect.sh
    ```
 
+   > **Using `uvx` or `pip` instead of cloning:** Once published on PyPI, you can run directly without cloning this repository:
+   > ```bash
+   > uvx ai-job-search-mcp --root /path/to/ai-job-search
+   > ```
+
    The launcher creates `.venv`, installs `ai-job-search-mcp`, starts the loopback server on `127.0.0.1:8765`, opens a zero-config Cloudflare Quick Tunnel (`https://<random>.trycloudflare.com`), and prints:
 
    - `Gemini Web MCP URL`
@@ -91,7 +110,7 @@ Quick Tunnel URLs and OAuth tokens stay in memory only, and stopping the launche
 
 ## Exposure modes
 
-Choose the mode that matches how you run Gemini:
+Choose the mode that matches how you run Gemini (or an optional local/gateway setup):
 
 | Mode | Requirements | Permanent URL | Best for |
 | --- | --- | --- | --- |
@@ -99,7 +118,7 @@ Choose the mode that matches how you run Gemini:
 | Tailscale Funnel | Free Tailscale account | Yes (`*.ts.net`) | Regular Gemini desktop app and Gemini web use without a domain |
 | Cloudflare Named Tunnel | Domain on Cloudflare and `cloudflared` | Yes (such as `mcp.example.com`) | Regular Gemini desktop app and Gemini web use on your own domain |
 | Local-only (`--local-only`) | None | Local (`127.0.0.1`) | Optional local MCP clients on the same machine (Antigravity, Gemini CLI) |
-| Stdio (`--stdio`) | None | N/A (stdio) | Running behind [Supergateway](https://github.com/supercorp-ai/supergateway) or inside stdio MCP clients |
+| Stdio (`--stdio`) | None | N/A (stdio) | Optional [Supergateway](https://github.com/supercorp-ai/supergateway) or stdio MCP clients |
 
 ### Permanent URL without a domain (Tailscale Funnel)
 
@@ -157,6 +176,23 @@ If you want to connect a local MCP client on the same machine instead of the Gem
 	}
 }
 ```
+
+### Optional stdio mode
+
+For stdio-based MCP clients (or when running behind a gateway), pass `--stdio` (no tunnel or OAuth needed):
+
+```json
+{
+	"mcpServers": {
+		"ai-job-search": {
+			"command": "uvx",
+			"args": ["ai-job-search-mcp", "--stdio", "--root", "/path/to/ai-job-search"]
+		}
+	}
+}
+```
+
+If running from a local git clone instead of `uvx`, set `"command"` to `"/path/to/ai-job-search-mcp/connect.sh"` (or `"connect.cmd"` on Windows) and `"args"` to `["--stdio", "--root", "/path/to/ai-job-search"]`.
 
 ### Using with Supergateway
 
