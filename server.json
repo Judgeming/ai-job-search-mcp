@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Judgeming/ai-job-search-mcp",
+  "title": "AI Job Search MCP",
+  "description": "Authenticated MCP sidecar connecting Gemini, Claude Desktop, and MCP clients to ai-job-search.",
+  "repository": {
+    "url": "https://github.com/Judgeming/ai-job-search-mcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/Judgeming/ai-job-search-mcp",
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "ai-job-search-mcp",
+      "version": "0.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "AI_JOB_SEARCH_ROOT",
+          "description": "Path to your local ai-job-search workspace (optional when auto-discovered).",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}
