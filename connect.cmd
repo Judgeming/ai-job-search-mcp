@@ -25,14 +25,14 @@ if not errorlevel 1 (
 
 set "BOOTSTRAP_PY="
 for %%P in ("py -3" "python" "python3") do (
-    %%~P -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+    %%~P -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
     if not errorlevel 1 (
         set "BOOTSTRAP_PY=%%~P"
         goto found_python
     )
 )
 
-echo ERROR: Python 3.10 or newer (or uv) is required to run connect. 1>&2
+echo ERROR: Python 3.11 or newer (or uv) is required to run connect. 1>&2
 set "EXIT_CODE=1"
 goto maybe_pause
 
