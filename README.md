@@ -8,9 +8,12 @@
 [![MCP: Streamable HTTP | stdio](https://img.shields.io/badge/MCP-Streamable%20HTTP%20%7C%20stdio-purple.svg)](https://modelcontextprotocol.io/)
 [![Upstream: ai-job-search](https://img.shields.io/badge/upstream-ai--job--search-black.svg)](https://github.com/ai-job-search-dev/ai-job-search)
 
-Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your **Google AI Pro or Google AI Ultra** usage—save your Claude Code, Antigravity, and coding-agent quota for engineering while keeping every CV, tracker row, and upstream file local and untouched.
+Run [`ai-job-search-dev/ai-job-search`](https://github.com/ai-job-search-dev/ai-job-search) from the **Gemini desktop app and Gemini web** using your **Google AI Pro or Google AI Ultra** usage—save your Claude Code, Antigravity, and coding-agent quota for engineering while keeping your local workspace files and upstream checkout untouched.
 
-[Quickstart](#quickstart) · [Why MCP vs. Coding Agents](#why-gemini-mcp-instead-of-a-coding-agent) · [Exposure Modes](#exposure-modes) · [Workflows & Tools](#workflows-and-tools) · [Security](#security-and-privacy)
+> [!WARNING]
+> **Early version — do not leave connected:** `ai-job-search-mcp` is an early release with security hardening in progress. Only run the server and tunnel during active sessions, and stop them (`Ctrl+C`) when you are done.
+
+[Quickstart](#quickstart) · [Why MCP vs. Coding Agents](#why-gemini-mcp-instead-of-a-coding-agent) · [Exposure Modes](#exposure-modes) · [Workflows & Tools](#workflows-and-tools) · [Security & Privacy](#security-and-privacy)
 
 <!-- Demo video/GIF: paste your GitHub-hosted MP4/GIF URL here once recorded -->
 [<img width="1200" height="434" alt="Code_Generated_Image" src="https://github.com/user-attachments/assets/f7741fd0-e30a-4040-9f37-241afdffc7d6" />](https://github.com/user-attachments/assets/0a0021ef-d405-466d-9b2c-c7e3b835891f)
@@ -22,7 +25,7 @@ Upstream `ai-job-search` already supports coding agents (Claude Code, Codex, Ant
 If you have a **Google AI Pro** or **Google AI Ultra** subscription, your plan includes separate usage in the **Gemini desktop app and Gemini web**, which cannot access local files or CLIs directly. `ai-job-search-mcp` bridges your local `ai-job-search` checkout to Gemini over an authenticated Model Context Protocol (MCP) tunnel:
 
 - **Use your Gemini web & desktop usage.** Offload prompt-heavy `/scrape`, `/rank`, `/apply`, `/interview`, and `/upskill` turns onto your Google AI subscription instead of paying separately for Claude Code or burning Antigravity / coding-agent quota.
-- **Keep personal data local.** No CVs, cover letters, tracker rows, or secrets live in this repository. All job search state stays inside your local `ai-job-search` workspace.
+- **Keep personal files in your local workspace.** No CVs, cover letters, tracker rows, or secrets are stored in this repository—files stay on disk in your local `ai-job-search` workspace. However, **the contents** of your CV, cover letters, and `CLAUDE.md` profile are sent to **Google** when Gemini reads them, and pass through **Cloudflare** when a Cloudflare tunnel is used (see [Data flow and privacy](#data-flow-and-privacy)).
 - **Zero edits to upstream.** Runs as an independent sidecar package calling upstream `tools/*.py` scripts and Bun portal CLIs as subprocesses, so pulling upstream improvements never causes merge conflicts.
 - **No auto-submission.** Like upstream `ai-job-search`, this server stops short of filling forms or submitting applications on your behalf—you review every compiled PDF and send it yourself.
 - **Optional local & gateway modes.** Also supports `--local-only` loopback HTTP and `--stdio` (for [Supergateway](https://github.com/supercorp-ai/supergateway) or local stdio MCP clients) when needed.
@@ -46,6 +49,8 @@ flowchart LR
     Tunnel -->|"Loopback HTTP (127.0.0.1:8765)"| Server["ai-job-search-mcp"]
     Server -->|"Subprocess and path-confined I/O"| Workspace["Local ai-job-search workspace"]
 ```
+
+When Gemini calls MCP tools or reads MCP resources, the contents of your CV, cover letters, `CLAUDE.md` profile, and tracker entries are sent to **Google**, and pass through **Cloudflare** when using Cloudflare Quick Tunnel or Named Tunnel (or through **Tailscale** when using Tailscale Funnel).
 
 Persistent OAuth state for permanent URL modes lives outside your workspace in your operating system state directory (`%LOCALAPPDATA%\ai-job-search-mcp` on Windows, `~/.local/state/ai-job-search-mcp` on macOS and Linux). Quick Tunnel mode keeps OAuth credentials in memory only.
 
@@ -313,6 +318,14 @@ Exposed MCP resources:
 </details>
 
 ## Security and privacy
+
+### Data flow and privacy
+
+- **Files stay local, contents are sent to Google.** Your CV, cover letters, `CLAUDE.md` profile, tracker CSV, and job archive files stay on disk inside your local `ai-job-search` workspace and are never stored in this repository. However, whenever Gemini reads them through MCP tools or resources, **their contents** (including CV text, profile details, job postings, tracker entries, and rendered PDF page images) are sent to **Google** for model processing.
+- **Traffic passes through your tunnel provider.** When using **Cloudflare Quick Tunnel** or **Cloudflare Named Tunnel**, MCP requests and responses—including your CV and profile contents—pass through **Cloudflare's network** (Cloudflare terminates HTTPS at the edge before forwarding to your local `cloudflared` daemon). When using **Tailscale Funnel**, traffic routes through Tailscale's Funnel infrastructure. Only `--local-only` and `--stdio` modes avoid a remote tunnel.
+- **Do not leave connected (early version).** Because `ai-job-search-mcp` is an early version undergoing security review, start the server and tunnel only when you are actively running a session and stop them immediately afterward.
+
+### Local safety controls
 
 `ai-job-search-mcp` enforces local safety boundaries before any remote Gemini call touches your files:
 
