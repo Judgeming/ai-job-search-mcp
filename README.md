@@ -296,9 +296,9 @@ Exposed MCP resources:
 | `get_workflow_spec` | Return the canonical markdown spec for a workflow command (auto-including sibling files such as `search-queries.md` for `/scrape`). |
 | `get_candidate_profile` | Return `CLAUDE.md` and a manifest of `.claude/skills/job-application-assistant/*.md` files. |
 | `list_portals` | Discover installed portal CLIs, `enabled` flags, documented flags, and Bun availability. |
-| `run_portal_search` | Run a portal CLI `search --format json` with validated `extra_flags` and optional deduplication. |
-| `run_portal_search_batch` | Run multiple portal CLI searches concurrently with per-portal rate caps and pooled deduplication. |
-| `run_portal_detail` | Run a portal CLI `detail --format json` and sanitize text fields through `tools/posting_guard.py`. |
+| `run_portal_search` | Run a portal CLI `search --format json` with validated `extra_flags`, `posting_guard.py` text sanitization, and optional deduplication. |
+| `run_portal_search_batch` | Run multiple portal CLI searches concurrently with per-portal rate caps, `posting_guard.py` sanitization, and pooled deduplication. |
+| `run_portal_detail` | Run a portal CLI `detail --format json` and sanitize all string fields through `tools/posting_guard.py`. |
 | `scrape_state_store` | Persist enriched scrape hits to `job_scraper/seen_jobs.json` via `tools/scrape_state.py`. |
 | `fetch_and_guard_posting` | Run `tools/fetch_page.py` into a temporary directory and pipe the result through `tools/posting_guard.py`. |
 | `guard_posting_text` | Sanitize pasted posting text through `tools/posting_guard.py` with optional counts-only archive. |
@@ -306,13 +306,13 @@ Exposed MCP resources:
 | `rank_sweep` | Run deadline expiry sweeps via `tools/rank_state.py sweep`. |
 | `rank_apply` | Persist scoring results to `job_scraper/seen_jobs.json` via `tools/rank_state.py apply`. |
 | `write_application_tex` | Normalize the application slug and write `cv/main_<slug>.tex` or `cover_letters/cover_<slug>.tex`. |
-| `compile_and_verify_pdf` | Compile with `lualatex` or `xelatex`, run `verify_pdf.py` and `verify_layout.py`, extract ATS text, return page PNGs as `ImageContent`, and remove auxiliary files on success. |
+| `compile_and_verify_pdf` | Disabled by default (`--allow-latex-compile` to enable). Compiles with `lualatex` or `xelatex` using a stripped environment inside an OS sandbox (`bwrap` on Linux, `sandbox-exec` on macOS) or with per-compile terminal approval, verifies PDF and layout, extracts ATS text, returns page PNGs, and removes auxiliary files on success. |
 | `tracker_list` | Read `job_search_tracker.csv` via `csv.DictReader` with optional status and company filters. |
 | `tracker_upsert` | Update an open row or append a new row, migrate missing `deadline` headers, preserve unknown columns, and sanitize values. |
 | `append_outcome` | Create or update `documents/applications/<slug>/outcome.md` using the archive status enum without overwriting history. |
 | `generate_html_report` | Run `tools/html_report.py` and return the output path and summary line. |
-| `list_workspace_files` | List entries in a workspace directory while hiding `.env*` files. |
-| `read_workspace_file` | Read text files inside the workspace, extract PDF text under `documents/`, and auto-guard `documents/postings/`. |
+| `list_workspace_files` | List entries in a workspace directory while hiding `.env*`, `.git/`, `.mcp.json`, `.npmrc`, `.pypirc`, `.netrc`, and `.claude/settings*.json`. |
+| `read_workspace_file` | Read text files inside the workspace (blocking sensitive config/token files), extract PDF text under `documents/`, and auto-guard `documents/postings/`. |
 | `write_workspace_file` | Write files inside allowed user data directories (`cv/`, `cover_letters/`, `documents/applications/`, `company_research/`, `upskill/`, `reports/`, `gmail_sync/`). |
 
 </details>
@@ -330,14 +330,15 @@ Exposed MCP resources:
 `ai-job-search-mcp` enforces local safety boundaries before any remote Gemini call touches your files:
 
 - **Loopback bind only.** The HTTP server binds only to `127.0.0.1`, `localhost`, or `::1` and rejects non-loopback `--host` values. Public access goes only through your outbound HTTPS tunnel.
-- **Mandatory OAuth 2.1 on public origins.** Whenever a public origin is active, `/mcp` rejects unauthenticated requests with HTTP `401` and an RFC 9728 `WWW-Authenticate` challenge. Tokens require PKCE, RFC 8707 audience binding to the `/mcp` resource URL, and consent approval with the terminal approval code (locked out after 5 failed attempts). Pre-registered credentials allow only official Google OAuth redirect URIs plus explicit `--oauth-redirect-uri` entries.
+- **Mandatory OAuth 2.1 on public origins.** Whenever a public origin is active, `/mcp` rejects unauthenticated requests with HTTP `401` and an RFC 9728 `WWW-Authenticate` challenge. Tokens require PKCE, RFC 8707 audience binding to the `/mcp` resource URL, and consent approval with the terminal approval code (locked out after 5 failed attempts). Pre-registered credentials allow only official Google OAuth redirect URIs plus explicit `--oauth-redirect-uri` entries. Dynamic Client Registration restricts redirect URIs to Google OAuth, loopback, or explicit `--oauth-redirect-uri` entries, sanitizes control characters from `client_name`, prints the redirect host next to the approval code, and caps total registrations at 20.
 - **DNS rebinding protection.** The server checks the HTTP `Host` header against loopback hosts plus the active public origin and rejects unexpected hosts with HTTP `421`.
-- **Workspace path confinement.** Every file tool resolves paths inside the target workspace and verifies identity with `os.path.samefile` to block `..` traversal, case-variant bypasses, and escaping symlinks.
-- **Secret denylist.** Reads and writes to `.env`, `.env.*`, `~/.ssh`, `~/.aws`, and `~/.gnupg` fail with `SecurityError`.
-- **Protected upstream paths.** Writes to `.claude/`, `.agents/`, `.github/`, `tools/`, `node_modules/`, `salary_lookup.py`, `bunfig.toml`, and `.npmrc` fail unless `--allow-framework-edits` is set. Writes to `CLAUDE.md` fail unless `--allow-profile-edits` is set.
+- **Workspace path confinement.** Every file tool rejects UNC and device paths (`\\host\share`, `//host/share`, `\\?\...`) before path resolution, resolves paths inside the target workspace, and verifies identity with `os.path.samefile` to block `..` traversal, case-variant bypasses, and escaping symlinks.
+- **Secret and credential denylist.** Reads and writes to `.env`, `.env.*`, `.git/`, `.mcp.json`, `.npmrc`, `.pypirc`, `.netrc`, `.claude/settings.json`, `.claude/settings.local.json`, `~/.ssh`, `~/.aws`, and `~/.gnupg` fail with `SecurityError` and are hidden from `list_workspace_files`.
+- **Protected upstream and instruction paths.** Writes to `.git/` are unconditionally blocked at any depth. Writes to `.claude/`, `.agents/`, `.github/`, `CLAUDE.md` (nested), `AGENTS.md`, `GEMINI.md`, `.gitignore`, `.gitattributes`, `.gitmodules`, `.mcp.json`, `.npmrc`, `bunfig.toml`, `salary_lookup.py`, hidden dot-paths inside user-data folders, `tools/`, and `node_modules/` fail unless `--allow-framework-edits` is set. Writes to root `CLAUDE.md` fail unless `--allow-profile-edits` is set.
 - **Structured state protection.** `write_workspace_file` blocks direct writes to `job_search_tracker.csv`, `job_scraper/seen_jobs.json`, and `documents/applications/*/outcome.md`. Use `tracker_upsert`, `scrape_state_store`, `rank_apply`, and `append_outcome` instead.
-- **Mandatory posting integrity gate.** `fetch_and_guard_posting`, `guard_posting_text`, `run_portal_detail`, and reads under `documents/postings/` pass untrusted job postings through `tools/posting_guard.py`. Archived `job_posting.md` files store cleaned text and integer finding counts only, never removed excerpts.
-- **Subprocess safety.** External commands run with argument arrays (`shell=False`) and explicit timeouts. Cloudflare tunnel tokens pass through the child environment, never in command arguments. `lualatex` and `xelatex` run with `-interaction=nonstopmode` and `-no-shell-escape`.
+- **Mandatory posting integrity gate.** `fetch_and_guard_posting`, `guard_posting_text`, `run_portal_search`, `run_portal_search_batch`, `run_portal_detail`, and reads under `documents/postings/` pass untrusted job postings and portal JSON text fields through `tools/posting_guard.py` using line-anchored output delimiter parsing. Archived `job_posting.md` files store cleaned text and integer finding counts only, never removed excerpts.
+- **Opt-in, isolated LaTeX compilation.** `compile_and_verify_pdf` is disabled by default because TeX/LuaTeX can read files outside the workspace. Pass `--allow-latex-compile` to enable it; LaTeX runs with `-interaction=nonstopmode`, `-no-shell-escape`, `openin_any=p`, `openout_any=p`, and a minimal allowlisted environment (no inherited API keys or tunnel tokens) inside a document-folder OS sandbox (`bwrap` on Linux, `sandbox-exec` on macOS), falling back to explicit per-compile terminal approval where an OS sandbox is unavailable.
+- **Subprocess safety.** External commands run with argument arrays (`shell=False`) and explicit timeouts. Cloudflare tunnel tokens pass through the child environment, never in command arguments.
 
 ## Diagnostics and workspace resolution
 

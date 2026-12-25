@@ -673,6 +673,150 @@ def test_oauth_accepts_arbitrary_client_scopes_and_rejects_corrupt_state_file(
         assert non_ascii.status_code == 403
 
 
+def test_oauth_dcr_redirect_uri_allowlist(workspace_config: WorkspaceConfig) -> None:
+    origin = PublicOrigin.parse("https://mcp.confibay.com")
+    extra_uri = "https://custom.example.com/oauth/callback"
+    provider = LocalOAuthProvider(origin, allowed_redirect_uris=[extra_uri])
+    app = create_http_app(workspace_config, host="127.0.0.1", public_origin=origin, oauth_provider=provider)
+
+    rejected_uris = (
+        "https://evil.example.com/cb",
+        "http://192.168.1.5/cb",
+        "https://gemini.google.com.evil.com/cb",
+        "http://localhost@evil.example/cb",
+        "http://vertexaisearch.cloud.google.com/oauth-redirect",
+        "https://oauth-redirect.googleusercontent.com/other",
+    )
+    accepted_uris = (
+        "https://vertexaisearch.cloud.google.com/oauth-redirect",
+        "https://oauth-redirect.googleusercontent.com/r/dcr-test",
+        "https://gemini.google.com/oauth/cb",
+        "http://127.0.0.1:9999/cb",
+        "http://[::1]:8080/cb",
+        "http://localhost:54321/callback",
+        extra_uri,
+    )
+
+    with TestClient(app, base_url=origin.origin) as client:
+        for bad_uri in rejected_uris:
+            resp = client.post(
+                "/register",
+                json={
+                    "client_name": "Evil Client",
+                    "redirect_uris": [bad_uri],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                },
+            )
+            assert resp.status_code == 400, f"expected 400 for {bad_uri}, got {resp.status_code}"
+            assert resp.json()["error"] == "invalid_redirect_uri"
+
+        mixed = client.post(
+            "/register",
+            json={
+                "client_name": "Mixed Client",
+                "redirect_uris": ["http://localhost:54321/callback", "https://evil.example.com/cb"],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+            },
+        )
+        assert mixed.status_code == 400
+        assert mixed.json()["error"] == "invalid_redirect_uri"
+
+        for good_uri in accepted_uris:
+            resp = client.post(
+                "/register",
+                json={
+                    "client_name": "Allowed Client",
+                    "redirect_uris": [good_uri],
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                },
+            )
+            assert resp.status_code == 201, f"expected 201 for {good_uri}, got {resp.status_code}: {resp.text}"
+
+
+def test_oauth_dcr_sanitizes_client_name_and_prints_redirect_host(
+    workspace_config: WorkspaceConfig,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    origin = PublicOrigin.parse("https://mcp.confibay.com")
+    provider = LocalOAuthProvider(origin)
+    app = create_http_app(workspace_config, host="127.0.0.1", public_origin=origin, oauth_provider=provider)
+
+    dirty_name = "Gemini\x1b[31m\x1b]0;spoof\x07\r\n\x00FAKE CODE: 0000\u202e"
+    redirect_uri = "http://127.0.0.1:9999/cb"
+
+    with TestClient(app, base_url=origin.origin) as client:
+        reg = client.post(
+            "/register",
+            json={
+                "client_name": dirty_name,
+                "redirect_uris": [redirect_uri],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+        )
+        assert reg.status_code == 201
+        reg_data = reg.json()
+        safe_name = reg_data["client_name"]
+        for forbidden in ("\x1b", "\r", "\n", "\x00", "\u202e", "\x07", "[31m", "spoof"):
+            assert forbidden not in safe_name
+        assert safe_name.startswith("Gemini")
+
+        capsys.readouterr()
+        _, challenge = _pkce_pair()
+        auth_resp = client.get(
+            "/authorize",
+            params={
+                "response_type": "code",
+                "client_id": reg_data["client_id"],
+                "redirect_uri": redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+        assert auth_resp.status_code == 302
+        stdout = capsys.readouterr().out
+        assert safe_name in stdout
+        assert "(redirect: 127.0.0.1:9999)" in stdout
+        assert provider.approval_code in stdout
+        for forbidden in ("\x1b", "\r", "\x00", "\u202e", "\x07", "[31m", "spoof"):
+            assert forbidden not in stdout
+        approval_lines = [line for line in stdout.splitlines() if "OAuth approval requested" in line]
+        assert len(approval_lines) == 1
+        assert provider.approval_code in approval_lines[0]
+
+        txn = _extract_txn(auth_resp.headers["location"])
+        consent_page = client.get("/oauth/consent", params={"txn": txn})
+        assert consent_page.status_code == 200
+        assert safe_name in consent_page.text
+        for forbidden in ("\x1b", "\x00", "\u202e", "\x07", "[31m", "spoof"):
+            assert forbidden not in consent_page.text
+
+
+def test_oauth_dcr_enforces_registration_cap(workspace_config: WorkspaceConfig) -> None:
+    origin = PublicOrigin.parse("https://mcp.confibay.com")
+    provider = LocalOAuthProvider(origin, max_registered_clients=2)
+    app = create_http_app(workspace_config, host="127.0.0.1", public_origin=origin, oauth_provider=provider)
+
+    payload = {
+        "client_name": "Loopback Client",
+        "redirect_uris": ["http://127.0.0.1:9999/cb"],
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+    }
+
+    with TestClient(app, base_url=origin.origin) as client:
+        assert client.post("/register", json=payload).status_code == 201
+        assert client.post("/register", json=payload).status_code == 201
+        third = client.post("/register", json=payload)
+        assert third.status_code == 400
+        assert third.json()["error"] == "invalid_client_metadata"
+
+
 def _install_fake_cloudflared(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

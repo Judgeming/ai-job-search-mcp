@@ -129,6 +129,7 @@ def build_workspace_config(
     cli_python: str | Path | None = None,
     allow_framework_edits: bool = False,
     allow_profile_edits: bool = False,
+    allow_latex_compile: bool = False,
 ) -> WorkspaceConfig:
     root = resolve_workspace_root(cli_root)
     python_executable = resolve_python_executable(cli_python)
@@ -137,4 +138,5 @@ def build_workspace_config(
         python_executable=python_executable,
         allow_framework_edits=allow_framework_edits,
         allow_profile_edits=allow_profile_edits,
+        allow_latex_compile=allow_latex_compile,
     )

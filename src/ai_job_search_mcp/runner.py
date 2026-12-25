@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -8,6 +9,40 @@ import subprocess
 
 from .models import ToolExecutionError, WorkspaceConfig
 from .security import resolve_jailed_path
+
+_COMMON_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "TZ",
+)
+
+_WINDOWS_ENV_ALLOWLIST: tuple[str, ...] = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+)
+
+_TEX_ENV_ALLOWLIST: tuple[str, ...] = (
+    "TEXMFDIST",
+    "TEXMFMAIN",
+    "TEXMFLOCAL",
+    "TEXMFHOME",
+    "TEXMFVAR",
+    "TEXMFCACHE",
+    "OSFONTDIR",
+    "FONTCONFIG_PATH",
+    "FONTCONFIG_FILE",
+)
 
 
 @dataclass(frozen=True)
@@ -23,6 +58,31 @@ def find_executable(name: str) -> str | None:
     return shutil.which(name)
 
 
+def build_minimal_env(
+    extra: dict[str, str] | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
+    include_tex: bool = False,
+) -> dict[str, str]:
+    source = os.environ if base_env is None else base_env
+    allowed: list[str] = list(_COMMON_ENV_ALLOWLIST)
+    if os.name == "nt":
+        allowed.extend(_WINDOWS_ENV_ALLOWLIST)
+    if include_tex:
+        allowed.extend(_TEX_ENV_ALLOWLIST)
+
+    env: dict[str, str] = {}
+    for key in allowed:
+        if key in source:
+            env[key] = source[key]
+
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if extra:
+        env.update(extra)
+    return env
+
+
 def run_subprocess(
     argv: list[str],
     cwd: Path,
@@ -30,10 +90,14 @@ def run_subprocess(
     *,
     stdin_text: str | None = None,
     env_extra: dict[str, str] | None = None,
+    env_override: dict[str, str] | None = None,
 ) -> SubprocessResult:
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    if env_override is not None:
+        env = dict(env_override)
+    else:
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
     if env_extra:
         env.update(env_extra)
 

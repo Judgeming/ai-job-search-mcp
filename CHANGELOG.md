@@ -2,6 +2,15 @@
 
 All notable changes to `ai-job-search-mcp` will be documented in this file.
 
+## [0.1.1] - 2026-12-25
+
+### Security
+- **Opt-in, isolated LaTeX compilation**: disabled `compile_and_verify_pdf` by default (`--allow-latex-compile` to enable), stripped inherited subprocess secrets using a minimal allowlisted environment with `openin_any=p` and `openout_any=p`, and added document-folder OS sandboxing (`bwrap` on Linux, `sandbox-exec` on macOS) with per-compile interactive terminal approval fallback.
+- **Nested instruction, git, and sensitive file guards**: blocked `.git/` at any depth unconditionally; blocked `.claude/`, `.agents/`, `.github/`, nested `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `.gitignore`, `.gitattributes`, `.gitmodules`, `.mcp.json`, and user-data dotfiles on write; blocked reads and hid listings for `.git/`, `.mcp.json`, `.npmrc`, `.pypirc`, `.netrc`, `.claude/settings.json`, and `.claude/settings.local.json`; rejected Windows UNC and device paths before path resolution.
+- **`posting_guard` delimiter parsing**: anchored `--- findings ---` and `--- text ---` parsing to standalone lines so hidden HTML blocks containing marker text cannot hijack `cleaned_text` or drop findings.
+- **OAuth Dynamic Client Registration hardening**: restricted DCR redirect URIs to Google OAuth, loopback, and explicit `--oauth-redirect-uri` entries, sanitized ANSI and control characters from `client_name`, printed the redirect host next to the approval code, capped registrations at 20, and enforced allowlist filtering on persisted client state.
+- **Full portal guard coverage**: routed `run_portal_search`, `run_portal_search_batch`, and all string fields (including nested fields) in `run_portal_detail` through `tools/posting_guard.py`.
+
 ## [0.1.0] - 2026-12-22
 
 ### Added

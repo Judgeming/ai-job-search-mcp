@@ -6,6 +6,7 @@ from dataclasses import fields
 import json
 from pathlib import Path
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -13,7 +14,14 @@ from typing import Any
 
 import yaml
 
-from ..models import PortalSearchSpec, ToolExecutionError, ValidationError, WorkspaceConfig
+from ..models import (
+    GuardOutcome,
+    PortalSearchSpec,
+    PostingGuardResult,
+    ToolExecutionError,
+    ValidationError,
+    WorkspaceConfig,
+)
 from ..runner import find_executable, run_subprocess, run_target_python
 from ..security import (
     resolve_jailed_path,
@@ -23,6 +31,7 @@ from ..security import (
 from .postings import run_posting_guard
 
 FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---\s*(?:\r?\n(.*))?$", re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[a-zA-Z!/]")
 DETAIL_TEXT_FIELDS = ("description", "body", "text", "summary")
 MAX_BATCH_SEARCHES = 30
 DEFAULT_BATCH_WORKERS = 4
@@ -149,6 +158,203 @@ def _run_temp_json_tool(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _looks_like_html(text: str) -> bool:
+    return ">" in text and bool(_HTML_TAG_RE.search(text))
+
+
+def _guard_report_from_result(res: PostingGuardResult) -> dict[str, Any]:
+    return {
+        "outcome": res.outcome.value,
+        "verdict": res.verdict,
+        "alarm": res.alarm,
+        "counts": res.counts(),
+        "findings": res.findings,
+    }
+
+
+def _aggregate_guard_results(results: list[PostingGuardResult]) -> dict[str, Any]:
+    if len(results) == 1:
+        return _guard_report_from_result(results[0])
+
+    alarm = any(r.alarm for r in results)
+    if alarm or any(r.outcome == GuardOutcome.ALARM for r in results):
+        outcome = GuardOutcome.ALARM.value
+    elif any(r.outcome == GuardOutcome.ERROR for r in results):
+        outcome = GuardOutcome.ERROR.value
+    elif all(r.outcome == GuardOutcome.REFUSED for r in results):
+        outcome = GuardOutcome.REFUSED.value
+    else:
+        outcome = GuardOutcome.CLEAN.value
+
+    counts: dict[str, int] = {}
+    for r in results:
+        for k, v in r.counts().items():
+            counts[k] = counts.get(k, 0) + int(v)
+
+    merged_findings: dict[str, Any] = {
+        "hidden_blocks": [],
+        "instruction_like": [],
+        "invisible_chars": {},
+        "invisible_flagged": 0,
+        "invisible_text": [],
+        "hidden_urls": [],
+        "visible_url_count": 0,
+        "homoglyph_runs": [],
+    }
+    errors: list[str] = []
+    for r in results:
+        findings = r.findings
+        for list_key in ("hidden_blocks", "instruction_like", "invisible_text", "hidden_urls", "homoglyph_runs"):
+            items = findings.get(list_key)
+            if isinstance(items, list):
+                merged_findings[list_key].extend(items)
+        inv_chars = findings.get("invisible_chars")
+        if isinstance(inv_chars, dict):
+            for ch_key, cnt in inv_chars.items():
+                if isinstance(cnt, (int, float)):
+                    merged_findings["invisible_chars"][ch_key] = (
+                        merged_findings["invisible_chars"].get(ch_key, 0) + int(cnt)
+                    )
+        for int_key in ("invisible_flagged", "visible_url_count"):
+            val = findings.get(int_key)
+            if isinstance(val, (int, float)):
+                merged_findings[int_key] += int(val)
+        err = findings.get("error")
+        if isinstance(err, str) and err:
+            errors.append(err)
+    if errors:
+        merged_findings["error"] = "; ".join(errors)
+
+    verdict = next((r.verdict for r in results if r.alarm and r.verdict), None)
+    if verdict is None and outcome == GuardOutcome.ERROR.value:
+        verdict = next((r.verdict for r in results if r.outcome == GuardOutcome.ERROR and r.verdict), None)
+    if verdict is None:
+        verdict = next(
+            (r.verdict for r in results if r.verdict and r.verdict != "posting_guard: clean"),
+            results[0].verdict,
+        )
+
+    return {
+        "outcome": outcome,
+        "verdict": verdict,
+        "alarm": alarm,
+        "counts": counts,
+        "findings": merged_findings,
+    }
+
+
+def _unpack_batched_guard_text(cleaned_text: str, marker: str, expected_count: int) -> list[str] | None:
+    tokens = re.split(rf"(?:^|\s+){re.escape(marker)}(\d+|END)(?=\s+|$)", cleaned_text)
+    if len(tokens) != 2 * expected_count + 3:
+        return None
+    if tokens[0].strip():
+        return None
+    unpacked: list[str] = []
+    for idx in range(expected_count):
+        label = tokens[1 + 2 * idx]
+        body = tokens[2 + 2 * idx]
+        if label != str(idx):
+            return None
+        unpacked.append(body.strip())
+    if tokens[-2] != "END" or tokens[-1].strip():
+        return None
+    return unpacked
+
+
+def _guard_json_value(
+    config: WorkspaceConfig,
+    data: Any,
+    *,
+    skip_top_level_keys: frozenset[str] = frozenset(),
+) -> tuple[Any, dict[str, Any] | None]:
+    html_slots: list[tuple[int, str]] = []
+    plain_slots: list[tuple[int, str]] = []
+    next_slot = 0
+
+    def _collect(node: Any, *, is_top_level: bool = False) -> None:
+        nonlocal next_slot
+        if isinstance(node, str):
+            if node.strip():
+                slot = next_slot
+                next_slot += 1
+                if _looks_like_html(node):
+                    html_slots.append((slot, node))
+                else:
+                    plain_slots.append((slot, node))
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if is_top_level and k in skip_top_level_keys:
+                    continue
+                _collect(v)
+        elif isinstance(node, list):
+            for item in node:
+                _collect(item)
+
+    _collect(data, is_top_level=True)
+    if next_slot == 0:
+        return data, None
+
+    cleaned_by_slot: dict[int, str] = {}
+    guard_results: list[PostingGuardResult] = []
+
+    for slot, val in html_slots:
+        res = run_posting_guard(config, raw_text=val, mode="auto")
+        cleaned_by_slot[slot] = res.cleaned_text
+        guard_results.append(res)
+
+    if plain_slots:
+        if len(plain_slots) == 1:
+            slot, val = plain_slots[0]
+            res = run_posting_guard(config, raw_text=val, mode="text")
+            cleaned_by_slot[slot] = res.cleaned_text
+            guard_results.append(res)
+        else:
+            marker = f"AIJSSEP{secrets.token_hex(12)}"
+            packed_parts = [f"{marker}{i}\n{val}" for i, (_, val) in enumerate(plain_slots)]
+            packed_parts.append(f"{marker}END")
+            packed = "\n".join(packed_parts)
+            batch_res = run_posting_guard(config, raw_text=packed, mode="text")
+            unpacked = (
+                _unpack_batched_guard_text(batch_res.cleaned_text, marker, len(plain_slots))
+                if batch_res.outcome != GuardOutcome.ERROR
+                else None
+            )
+            if unpacked is not None:
+                for (slot, _), cleaned in zip(plain_slots, unpacked):
+                    cleaned_by_slot[slot] = cleaned
+                guard_results.append(batch_res)
+            else:
+                for slot, val in plain_slots:
+                    res = run_posting_guard(config, raw_text=val, mode="text")
+                    cleaned_by_slot[slot] = res.cleaned_text
+                    guard_results.append(res)
+
+    cursor = 0
+
+    def _rebuild(node: Any, *, is_top_level: bool = False) -> Any:
+        nonlocal cursor
+        if isinstance(node, str):
+            if node.strip():
+                slot = cursor
+                cursor += 1
+                return cleaned_by_slot[slot]
+            return node
+        if isinstance(node, dict):
+            rebuilt: dict[Any, Any] = {}
+            for k, v in node.items():
+                if is_top_level and k in skip_top_level_keys:
+                    rebuilt[k] = v
+                else:
+                    rebuilt[k] = _rebuild(v)
+            return rebuilt
+        if isinstance(node, list):
+            return [_rebuild(item) for item in node]
+        return node
+
+    sanitized = _rebuild(data, is_top_level=True)
+    return sanitized, _aggregate_guard_results(guard_results)
+
+
 def run_portal_search(
     config: WorkspaceConfig,
     portal: str,
@@ -187,10 +393,13 @@ def run_portal_search(
             "error": _parse_stderr_error(proc.stderr),
         }
 
-    data = _parse_json_stdout(proc.stdout, proc.stderr)
+    raw_data = _parse_json_stdout(proc.stdout, proc.stderr)
+    data, guard_report = _guard_json_value(config, raw_data)
     output: dict[str, Any] = {
         "portal": portal,
         "ok": True,
+        "alarm": bool(guard_report and guard_report["alarm"]),
+        "guard": guard_report,
         "data": data,
     }
     if proc.stderr.strip():
@@ -340,19 +549,25 @@ def run_portal_search_batch(
     pooled: list[dict[str, Any]] = []
     succeeded = 0
     failed = 0
+    any_alarm = False
 
     for idx, spec, outcome in completed:
         if outcome.get("ok"):
             data = outcome.get("data")
             raw_hits = data.get("results", []) if isinstance(data, dict) else data
             dict_hits = [h for h in raw_hits if isinstance(h, dict)] if isinstance(raw_hits, list) else []
+            run_alarm = bool(outcome.get("alarm", False))
+            any_alarm = any_alarm or run_alarm
             run_entry: dict[str, Any] = {
                 "index": idx,
                 "portal": spec.portal,
                 "query": spec.query,
                 "ok": True,
                 "result_count": len(dict_hits),
+                "alarm": run_alarm,
             }
+            if outcome.get("guard") is not None:
+                run_entry["guard"] = outcome["guard"]
             if outcome.get("warnings"):
                 run_entry["warnings"] = outcome["warnings"]
             runs.append(run_entry)
@@ -373,6 +588,7 @@ def run_portal_search_batch(
                     "query": spec.query,
                     "ok": False,
                     "result_count": 0,
+                    "alarm": False,
                     "error": outcome.get("error", "Portal search failed."),
                 }
             )
@@ -407,6 +623,7 @@ def run_portal_search_batch(
         "total_searches": len(specs),
         "succeeded": succeeded,
         "failed": failed,
+        "alarm": any_alarm,
         "raw_result_count": len(pooled),
         "runs": runs,
         "dedup": dedup_summary,
@@ -445,28 +662,20 @@ def run_portal_detail(
         for key in DETAIL_TEXT_FIELDS:
             val = sanitized.get(key)
             if isinstance(val, str) and val.strip():
-                res = run_posting_guard(config, raw_text=val, mode="text")
+                res = run_posting_guard(config, raw_text=val, mode="auto")
                 sanitized[key] = res.cleaned_text
-                guard_reports[key] = {
-                    "outcome": res.outcome.value,
-                    "verdict": res.verdict,
-                    "alarm": res.alarm,
-                    "counts": res.counts(),
-                    "findings": res.findings,
-                }
+                guard_reports[key] = _guard_report_from_result(res)
                 any_alarm = any_alarm or res.alarm
-        if not guard_reports:
-            res = run_posting_guard(
-                config, raw_text=json.dumps(data, ensure_ascii=False), mode="text"
-            )
-            guard_reports["payload"] = {
-                "outcome": res.outcome.value,
-                "verdict": res.verdict,
-                "alarm": res.alarm,
-                "counts": res.counts(),
-                "findings": res.findings,
-            }
-            any_alarm = res.alarm
+
+        sanitized, other_guard = _guard_json_value(
+            config,
+            sanitized,
+            skip_top_level_keys=frozenset(guard_reports.keys()),
+        )
+        if other_guard is not None:
+            guard_reports["other_fields"] = other_guard
+            any_alarm = any_alarm or bool(other_guard["alarm"])
+
         return {
             "portal": portal,
             "ok": True,
@@ -475,14 +684,13 @@ def run_portal_detail(
             "detail": sanitized,
         }
 
-    res = run_posting_guard(
-        config, raw_text=json.dumps(data, ensure_ascii=False), mode="text"
-    )
+    sanitized, guard_report = _guard_json_value(config, data)
     return {
         "portal": portal,
         "ok": True,
-        "alarm": res.alarm,
-        "guard": res.to_dict(),
+        "alarm": bool(guard_report and guard_report["alarm"]),
+        "guard": guard_report,
+        "detail": sanitized,
     }
 
 

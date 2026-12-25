@@ -9,17 +9,14 @@ from ..models import SecurityError, ValidationError, WorkspaceConfig
 from ..security import (
     assert_write_allowed,
     atomic_write_text,
+    is_denied_entry_name,
+    is_denied_path_parts,
     resolve_jailed_path,
     workspace_relative_posix,
 )
 from .postings import run_posting_guard
 
 SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache"})
-
-
-def _is_denied_entry(name: str) -> bool:
-    lowered = name.lower()
-    return lowered == ".env" or lowered.startswith(".env.")
 
 
 def list_workspace_files(
@@ -34,12 +31,14 @@ def list_workspace_files(
     entries: list[dict[str, Any]] = []
     truncated = False
     for child in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())):
-        if child.name in SKIP_DIRS or _is_denied_entry(child.name):
+        if child.name in SKIP_DIRS or is_denied_entry_name(child.name):
+            continue
+        rel = workspace_relative_posix(config.root, child)
+        if is_denied_path_parts(rel.split("/")):
             continue
         if len(entries) >= max_entries:
             truncated = True
             break
-        rel = workspace_relative_posix(config.root, child)
         entries.append(
             {
                 "path": rel,

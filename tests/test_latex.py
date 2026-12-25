@@ -1,12 +1,28 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+import sys
+from typing import Any
+
 import pytest
 
 from ai_job_search_mcp.models import SecurityError, WorkspaceConfig
-from ai_job_search_mcp.runner import SubprocessResult
+from ai_job_search_mcp.runner import SubprocessResult, build_minimal_env, run_subprocess
 from ai_job_search_mcp.tools import latex
 from tests.conftest import make_minimal_pdf_bytes
+
+
+def _latex_enabled_config(
+    workspace_config: WorkspaceConfig,
+    *,
+    approval_callback: Any = None,
+) -> WorkspaceConfig:
+    return replace(
+        workspace_config,
+        allow_latex_compile=True,
+        latex_approval_callback=approval_callback,
+    )
 
 
 def test_write_application_tex_normalizes_slug_and_protects_examples(
@@ -29,33 +45,56 @@ def test_write_application_tex_normalizes_slug_and_protects_examples(
         latex.write_application_tex(workspace_config, "cover_letter", "example", "overwrite")
 
 
-def test_compile_and_verify_pdf_renders_png_and_handles_layout_skip(
+def test_compile_disabled_by_default_without_running_subprocess(
     workspace_config: WorkspaceConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tex = latex.write_application_tex(
-        workspace_config, "cv", "Acme Dev", "\\documentclass{article}\n"
+        workspace_config, "cv", "Default Blocked", "\\documentclass{article}\n"
     )
-    tex_file = workspace_config.root / tex["path"]
+    called = False
+
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> SubprocessResult:
+        nonlocal called
+        called = True
+        raise AssertionError("run_subprocess must not be called when allow_latex_compile is False")
+
+    monkeypatch.setattr(latex, "run_subprocess", fail_if_called)
+
+    with pytest.raises(SecurityError, match="--allow-latex-compile"):
+        latex.compile_and_verify_pdf(workspace_config, "cv", tex["path"])
+    assert called is False
+
+
+def test_compile_and_verify_pdf_renders_png_and_handles_layout_skip(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(
+        cfg, "cv", "Acme Dev", "\\documentclass{article}\n"
+    )
+    tex_file = cfg.root / tex["path"]
     pdf_file = tex_file.with_suffix(".pdf")
     aux_file = tex_file.with_suffix(".aux")
     log_file = tex_file.with_suffix(".log")
 
     captured_argv: list[list[str]] = []
 
-    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs) -> SubprocessResult:
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
         captured_argv.append(argv)
         pdf_file.write_bytes(make_minimal_pdf_bytes("Alice Python 2022-2026", pages=2))
         aux_file.write_text("aux", encoding="utf-8")
         log_file.write_text("log", encoding="utf-8")
         return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
 
-    monkeypatch.setattr(latex, "find_executable", lambda name: name)
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
     monkeypatch.setattr(latex, "run_subprocess", fake_compile)
     monkeypatch.setenv("MOCK_VERIFY_LAYOUT_MODE", "skip")
 
-    report, images = latex.compile_and_verify_pdf(workspace_config, "cv", tex["path"])
+    report, images = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
     assert report["ok"] is True
+    assert report["execution_mode"] == "terminal_approved"
     assert "-no-shell-escape" in captured_argv[0]
     assert captured_argv[0][0] == "lualatex"
     assert report["page_count"] == 2
@@ -73,26 +112,225 @@ def test_compile_failure_returns_log_tail_without_images(
     workspace_config: WorkspaceConfig,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
     tex = latex.write_application_tex(
-        workspace_config, "cover_letter", "Beta", "\\broken\n"
+        cfg, "cover_letter", "Beta", "\\broken\n"
     )
-    tex_file = workspace_config.root / tex["path"]
+    tex_file = cfg.root / tex["path"]
     log_file = tex_file.with_suffix(".log")
 
-    def fake_fail(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs) -> SubprocessResult:
+    def fake_fail(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
         log_file.write_text("! Undefined control sequence.\nl.1 \\broken\n", encoding="utf-8")
         return SubprocessResult(argv=argv, returncode=1, stdout="", stderr="compile error")
 
-    monkeypatch.setattr(latex, "find_executable", lambda name: name)
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "xelatex" else None)
     monkeypatch.setattr(latex, "run_subprocess", fake_fail)
 
-    report, images = latex.compile_and_verify_pdf(workspace_config, "cover_letter", tex["path"])
+    report, images = latex.compile_and_verify_pdf(cfg, "cover_letter", tex["path"])
     assert report["ok"] is False
+    assert report["execution_mode"] == "terminal_approved"
     assert images == []
     assert "Undefined control sequence" in report["log_tail"]
 
 
 def test_compile_blocks_wrong_folder(workspace_config: WorkspaceConfig) -> None:
-    tex = latex.write_application_tex(workspace_config, "cv", "Wrong Folder", "x")
-    with pytest.raises(SecurityError):
-        latex.compile_and_verify_pdf(workspace_config, "cover_letter", tex["path"])
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Wrong Folder", "x")
+    with pytest.raises(SecurityError, match="cover_letters/"):
+        latex.compile_and_verify_pdf(cfg, "cover_letter", tex["path"])
+
+
+def test_compile_strips_secrets_from_subprocess_env(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SECRET_TOKEN", "super-secret")
+    monkeypatch.setenv("AI_JOB_SEARCH_TUNNEL_TOKEN", "tok")
+
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Env Check", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_file = tex_file.with_suffix(".pdf")
+
+    captured_env: dict[str, str] = {}
+
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        env_override = kwargs.get("env_override")
+        assert isinstance(env_override, dict)
+        captured_env.update(env_override)
+        pdf_file.write_bytes(make_minimal_pdf_bytes("Env Check 2022-2026", pages=2))
+        return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+    report, _ = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is True
+    assert "SECRET_TOKEN" not in captured_env
+    assert "AI_JOB_SEARCH_TUNNEL_TOKEN" not in captured_env
+    assert captured_env["openin_any"] == "p"
+    assert captured_env["openout_any"] == "p"
+
+    minimal = build_minimal_env(extra={"openin_any": "p"}, include_tex=True)
+    probe = run_subprocess(
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.environ.get('SECRET_TOKEN', ''), os.environ.get('openin_any', ''))",
+        ],
+        cwd=workspace_config.root,
+        env_override=minimal,
+    )
+    assert probe.returncode == 0
+    assert probe.stdout.strip() == "p"
+
+
+def test_compile_linux_bwrap_sandbox_plan(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config)
+    tex = latex.write_application_tex(cfg, "cv", "Linux Bwrap", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_file = tex_file.with_suffix(".pdf")
+    cv_dir = str(tex_file.parent.resolve())
+    root_str = str(cfg.root.resolve())
+
+    captured: dict[str, Any] = {}
+
+    def fake_which(name: str) -> str | None:
+        return {
+            "bwrap": "/usr/bin/bwrap",
+            "lualatex": "/usr/bin/lualatex",
+        }.get(name)
+
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env_override")
+        pdf_file.write_bytes(make_minimal_pdf_bytes("Linux Bwrap 2022-2026", pages=2))
+        return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(latex.sys, "platform", "linux")
+    monkeypatch.setattr(latex, "find_executable", fake_which)
+    monkeypatch.setattr(latex, "_is_bwrap_usable", lambda _path: True)
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+    report, _ = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is True
+    assert report["execution_mode"] == "bwrap"
+
+    argv: list[str] = captured["argv"]
+    assert argv[0] == "/usr/bin/bwrap"
+    assert "--unshare-all" in argv
+    bind_idx = argv.index("--bind")
+    assert argv[bind_idx : bind_idx + 3] == ["--bind", cv_dir, cv_dir]
+    assert root_str not in argv
+    assert "/home" not in argv
+    assert "/root" not in argv
+    assert captured["env"]["HOME"] == "/tmp"
+    assert captured["env"]["openin_any"] == "p"
+    assert captured["env"]["openout_any"] == "p"
+
+
+def test_compile_macos_sandbox_exec_plan_and_cleanup(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config)
+    tex = latex.write_application_tex(cfg, "cv", "Mac Sandbox", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_file = tex_file.with_suffix(".pdf")
+    cv_dir = tex_file.parent.resolve().as_posix()
+
+    captured: dict[str, Any] = {}
+
+    def fake_which(name: str) -> str | None:
+        return {
+            "sandbox-exec": "/usr/bin/sandbox-exec",
+            "lualatex": "/Library/TeX/texbin/lualatex",
+        }.get(name)
+
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        captured["argv"] = argv
+        captured["env"] = kwargs.get("env_override")
+        flag_idx = argv.index("-f")
+        profile_path = Path(argv[flag_idx + 1])
+        captured["profile_path"] = profile_path
+        captured["profile_text"] = profile_path.read_text(encoding="utf-8")
+        pdf_file.write_bytes(make_minimal_pdf_bytes("Mac Sandbox 2022-2026", pages=2))
+        return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(latex.sys, "platform", "darwin")
+    monkeypatch.setattr(latex, "find_executable", fake_which)
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+    report, _ = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is True
+    assert report["execution_mode"] == "sandbox-exec"
+
+    argv: list[str] = captured["argv"]
+    assert argv[0] == "/usr/bin/sandbox-exec"
+    assert argv[1] == "-f"
+    profile_text: str = captured["profile_text"]
+    assert "(deny default)" in profile_text
+    assert "(deny network*)" in profile_text
+    assert f'(subpath "{cv_dir}")' in profile_text
+
+    scratch_dir: Path = captured["profile_path"].parent
+    assert not scratch_dir.exists()
+
+
+def test_compile_fallback_terminal_approval_paths(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tex = latex.write_application_tex(
+        workspace_config, "cv", "Fallback Approval", "\\documentclass{article}\n"
+    )
+    tex_file = workspace_config.root / tex["path"]
+    pdf_file = tex_file.with_suffix(".pdf")
+
+    monkeypatch.setattr(latex.sys, "platform", "linux")
+    monkeypatch.setattr(
+        latex,
+        "find_executable",
+        lambda name: "/usr/bin/lualatex" if name == "lualatex" else None,
+    )
+
+    approved_calls: list[tuple[Path, str]] = []
+
+    def approve(path: Path, engine: str) -> bool:
+        approved_calls.append((path, engine))
+        return True
+
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        pdf_file.write_bytes(make_minimal_pdf_bytes("Approved 2022-2026", pages=2))
+        return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+    cfg_allow = _latex_enabled_config(workspace_config, approval_callback=approve)
+    report, _ = latex.compile_and_verify_pdf(cfg_allow, "cv", tex["path"])
+    assert report["ok"] is True
+    assert report["execution_mode"] == "terminal_approved"
+    assert approved_calls == [(tex_file.resolve(), "lualatex")]
+
+    subproc_called = False
+
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> SubprocessResult:
+        nonlocal subproc_called
+        subproc_called = True
+        raise AssertionError("run_subprocess must not be called when approval is denied")
+
+    monkeypatch.setattr(latex, "run_subprocess", fail_if_called)
+    cfg_deny = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: False)
+    with pytest.raises(SecurityError, match="denied"):
+        latex.compile_and_verify_pdf(cfg_deny, "cv", tex["path"])
+    assert subproc_called is False
+
+    monkeypatch.setattr(latex.sys.stdin, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(latex.sys.stderr, "isatty", lambda: False, raising=False)
+    monkeypatch.setattr(latex, "_TTY_PATH", str(workspace_config.root / "missing-tty"))
+    cfg_no_cb = _latex_enabled_config(workspace_config, approval_callback=None)
+    with pytest.raises(SecurityError, match="interactive terminal"):
+        latex.compile_and_verify_pdf(cfg_no_cb, "cv", tex["path"])
+    assert subproc_called is False

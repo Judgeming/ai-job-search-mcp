@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -256,3 +257,5 @@ class WorkspaceConfig:
     python_executable: Path
     allow_framework_edits: bool = False
     allow_profile_edits: bool = False
+    allow_latex_compile: bool = False
+    latex_approval_callback: Callable[[Path, str], bool] | None = None
