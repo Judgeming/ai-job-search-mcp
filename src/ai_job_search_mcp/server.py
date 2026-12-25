@@ -194,7 +194,7 @@ def create_mcp_server(
         ascii_dates: bool | None = None,
         render_dpi: int = 150,
     ) -> list[types.TextContent | types.ImageContent]:
-        """Compile LaTeX without shell-escape, verify PDF and layout, extract ATS text, and return page PNGs."""
+        """Compile LaTeX (requires --allow-latex-compile; sandboxed on Linux/macOS or terminal-approved), verify PDF and layout, extract ATS text, and return page PNGs."""
         report, png_images = latex.compile_and_verify_pdf(
             config,
             kind=kind,

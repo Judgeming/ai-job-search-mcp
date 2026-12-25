@@ -177,6 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow writes to CLAUDE.md.",
     )
+    parser.add_argument(
+        "--allow-latex-compile",
+        action="store_true",
+        default=False,
+        help="Allow compile_and_verify_pdf to run lualatex/xelatex (sandboxed on Linux/macOS, or with per-compile terminal approval).",
+    )
     return parser
 
 
@@ -190,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             cli_python=args.python_exe,
             allow_framework_edits=args.allow_framework_edits,
             allow_profile_edits=args.allow_profile_edits,
+            allow_latex_compile=args.allow_latex_compile,
         )
         mode = resolve_exposure_mode(
             stdio=args.stdio,

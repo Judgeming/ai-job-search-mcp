@@ -230,3 +230,9 @@ def test_cli_check_and_run(
     assert "https://mcp.confibay.com/mcp" in named_out
     assert "OAuth State File:" in named_out
     assert (tmp_path / "oauth_mcp.confibay.com.json").is_file()
+
+
+def test_cli_allow_latex_compile_flag() -> None:
+    parser = cli.build_parser()
+    assert parser.parse_args([]).allow_latex_compile is False
+    assert parser.parse_args(["--allow-latex-compile"]).allow_latex_compile is True
