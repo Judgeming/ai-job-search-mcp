@@ -282,10 +282,10 @@ def _build_sandbox_exec_plan(
     compile_argv: list[str],
     minimal_env: dict[str, str],
 ) -> _LatexExecutionPlan:
-    doc_dir = _validate_sbpl_path(str(resolved_tex.parent))
+    doc_dir = _validate_sbpl_path(resolved_tex.parent.as_posix())
     scratch_dir = Path(tempfile.mkdtemp(prefix="aijs_latex_sb_")).resolve()
     try:
-        scratch_str = _validate_sbpl_path(str(scratch_dir))
+        scratch_str = _validate_sbpl_path(scratch_dir.as_posix())
         profile_path = scratch_dir / "latex.sb"
         profile_text = "\n".join(
             [

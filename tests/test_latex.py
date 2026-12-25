@@ -240,7 +240,7 @@ def test_compile_macos_sandbox_exec_plan_and_cleanup(
     tex = latex.write_application_tex(cfg, "cv", "Mac Sandbox", "\\documentclass{article}\n")
     tex_file = cfg.root / tex["path"]
     pdf_file = tex_file.with_suffix(".pdf")
-    cv_dir = str(tex_file.parent.resolve())
+    cv_dir = tex_file.parent.resolve().as_posix()
 
     captured: dict[str, Any] = {}
 
