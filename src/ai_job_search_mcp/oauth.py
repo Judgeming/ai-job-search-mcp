@@ -13,6 +13,7 @@ import secrets
 import tempfile
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import urlsplit
 
 from mcp.server.auth.provider import (
@@ -22,6 +23,7 @@ from mcp.server.auth.provider import (
     AuthorizeError,
     OAuthAuthorizationServerProvider,
     RefreshToken,
+    RegistrationError,
     TokenError,
     construct_redirect_uri,
 )
@@ -42,11 +44,14 @@ from .models import ValidationError
 
 _CROCKFORD_BASE32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _APPROVAL_CLEAN_RE = re.compile(r"[\s-]+")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _CONSENT_TTL_SECONDS = 900
 _AUTH_CODE_TTL_SECONDS = 300
 _ACCESS_TOKEN_TTL_SECONDS = 3600
 _REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 _MAX_CONSENT_ATTEMPTS = 5
+_MAX_REGISTERED_CLIENTS = 20
 _DEFAULT_SCOPE = "mcp:tools"
 _TOKEN_AUTH_PATHS: frozenset[str] = frozenset({TOKEN_PATH, REVOCATION_PATH})
 
@@ -59,6 +64,7 @@ _GOOGLE_PREFIX_REDIRECT_URIS: tuple[tuple[str, str], ...] = (
     ("oauth-redirect.googleusercontent.com", "/r/"),
     ("gemini.google.com", "/"),
 )
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _CONSENT_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
@@ -83,6 +89,47 @@ def _canonical_url(raw: str) -> str | None:
         return str(AnyHttpUrl(raw)).rstrip("/")
     except PydanticValidationError:
         return None
+
+
+def _is_allowed_redirect_uri(
+    raw: str,
+    *,
+    extra_allowed: tuple[str, ...],
+    allow_loopback: bool,
+) -> bool:
+    if raw in _GOOGLE_EXACT_REDIRECT_URIS or raw in extra_allowed:
+        return True
+
+    parsed = urlsplit(raw)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+
+    if parsed.username is not None or parsed.password is not None:
+        return False
+
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().strip("[]")
+
+    if scheme == "https" and port is None:
+        path = parsed.path or ""
+        for allowed_host, path_prefix in _GOOGLE_PREFIX_REDIRECT_URIS:
+            if host == allowed_host and path.startswith(path_prefix):
+                return True
+
+    if allow_loopback and scheme in ("http", "https") and host in _LOOPBACK_HOSTS:
+        return True
+
+    return False
+
+
+def _sanitize_client_name(raw: str | None, fallback: str, *, max_len: int = 64) -> str:
+    text = _ANSI_OSC_RE.sub("", raw or "")
+    text = _ANSI_CSI_RE.sub("", text)
+    cleaned = "".join(ch for ch in text if unicodedata.category(ch)[0] != "C")
+    cleaned = " ".join(cleaned.split())[:max_len].strip()
+    return cleaned or fallback
 
 
 class TokenAuthMethodMiddleware:
@@ -122,22 +169,12 @@ class PreRegisteredClient(OAuthClientInformationFull):
         if redirect_uri is None:
             raise InvalidRedirectUriError("redirect_uri is required for the pre-registered client")
 
-        raw = str(redirect_uri)
-        if raw in _GOOGLE_EXACT_REDIRECT_URIS or raw in self.extra_allowed_redirect_uris:
-            return redirect_uri
-
-        parsed = urlsplit(raw)
-        if (
-            parsed.scheme.lower() == "https"
-            and parsed.username is None
-            and parsed.password is None
-            and parsed.port is None
+        if _is_allowed_redirect_uri(
+            str(redirect_uri),
+            extra_allowed=self.extra_allowed_redirect_uris,
+            allow_loopback=False,
         ):
-            host = (parsed.hostname or "").lower()
-            path = parsed.path or ""
-            for allowed_host, path_prefix in _GOOGLE_PREFIX_REDIRECT_URIS:
-                if host == allowed_host and path.startswith(path_prefix):
-                    return redirect_uri
+            return redirect_uri
 
         raise InvalidRedirectUriError(f"Redirect URI '{redirect_uri}' is not allowed for this client")
 
@@ -188,11 +225,15 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         *,
         state_file: Path | None = None,
         allowed_redirect_uris: Iterable[str] | None = None,
+        max_registered_clients: int = _MAX_REGISTERED_CLIENTS,
     ) -> None:
         self.public_origin = public_origin
         self.issuer_url = public_origin.origin
         self.resource_server_url = public_origin.mcp_url
         self._state_file = state_file
+        if isinstance(max_registered_clients, bool) or not isinstance(max_registered_clients, int) or max_registered_clients < 0:
+            raise ValidationError(f"max_registered_clients must be a non-negative integer, got {max_registered_clients!r}.")
+        self._max_registered_clients = max_registered_clients
         parsed_extra_uris: list[str] = []
         for uri in allowed_redirect_uris or ():
             cleaned = (uri or "").strip()
@@ -253,9 +294,21 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         now = time.time()
         for cid, raw_client in (data.get("registered_clients") or {}).items():
             try:
-                self._registered_clients[cid] = OAuthClientInformationFull.model_validate(raw_client)
+                parsed_client = OAuthClientInformationFull.model_validate(raw_client)
             except PydanticValidationError:
                 continue
+            redirect_uris = parsed_client.redirect_uris or []
+            if not redirect_uris or not all(
+                _is_allowed_redirect_uri(
+                    str(uri),
+                    extra_allowed=self._extra_redirect_uris,
+                    allow_loopback=True,
+                )
+                for uri in redirect_uris
+            ):
+                continue
+            safe_name = _sanitize_client_name(parsed_client.client_name, parsed_client.client_id)
+            self._registered_clients[cid] = parsed_client.model_copy(update={"client_name": safe_name})
 
         for tok, raw_access in (data.get("access_tokens") or {}).items():
             try:
@@ -341,7 +394,44 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         return self._registered_clients.get(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        self._registered_clients[client_info.client_id] = client_info
+        if (
+            client_info.client_id not in self._registered_clients
+            and len(self._registered_clients) >= self._max_registered_clients
+        ):
+            raise RegistrationError(
+                error="invalid_client_metadata",
+                error_description=(
+                    f"Maximum number of registered OAuth clients ({self._max_registered_clients}) reached."
+                ),
+            )
+
+        redirect_uris = client_info.redirect_uris or []
+        if not redirect_uris:
+            raise RegistrationError(
+                error="invalid_redirect_uri",
+                error_description=(
+                    "Redirect URI is required. Only Google OAuth, loopback, "
+                    "or configured --oauth-redirect-uri addresses are permitted."
+                ),
+            )
+        for uri in redirect_uris:
+            if not _is_allowed_redirect_uri(
+                str(uri),
+                extra_allowed=self._extra_redirect_uris,
+                allow_loopback=True,
+            ):
+                raise RegistrationError(
+                    error="invalid_redirect_uri",
+                    error_description=(
+                        f"Redirect URI '{uri}' is not allowed. Only Google OAuth, loopback, "
+                        "or configured --oauth-redirect-uri addresses are permitted."
+                    ),
+                )
+
+        safe_name = _sanitize_client_name(client_info.client_name, client_info.client_id)
+        client_info.client_name = safe_name
+        sanitized_client = client_info.model_copy(update={"client_name": safe_name})
+        self._registered_clients[sanitized_client.client_id] = sanitized_client
         self._save_state()
 
     def _validate_resource(self, requested_resource: str | None) -> str:
@@ -364,10 +454,11 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         resource = self._validate_resource(params.resource)
         txn_id = secrets.token_urlsafe(24)
         scopes = list(params.scopes) if params.scopes else [_DEFAULT_SCOPE]
+        safe_name = _sanitize_client_name(client.client_name, client.client_id)
         self._pending_txns[txn_id] = _PendingConsent(
             txn_id=txn_id,
             client_id=client.client_id,
-            client_name=client.client_name or client.client_id,
+            client_name=safe_name,
             scopes=scopes,
             code_challenge=params.code_challenge,
             redirect_uri=params.redirect_uri,
@@ -376,8 +467,9 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             resource=resource,
             expires_at=time.time() + _CONSENT_TTL_SECONDS,
         )
+        redirect_host = urlsplit(str(params.redirect_uri)).netloc or str(params.redirect_uri)
         print(
-            f"\n>>> OAuth approval requested by {client.client_name or client.client_id}. "
+            f"\n>>> OAuth approval requested by {safe_name} (redirect: {redirect_host}). "
             f"Enter Approval Code: {self.approval_code}\n",
             flush=True,
         )
