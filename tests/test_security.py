@@ -20,6 +20,7 @@ from ai_job_search_mcp.security import (
     sanitize_csv_field,
     validate_extra_flags,
 )
+from ai_job_search_mcp.tools.workspace import list_workspace_files, read_workspace_file
 
 
 def test_application_slug_normalization() -> None:
@@ -59,6 +60,82 @@ def test_denylist_blocks_env_and_home_secrets(mock_workspace: Path) -> None:
             assert_not_denied(Path.home() / dirname / "id_rsa")
 
 
+def test_unc_and_device_paths_rejected_before_resolve(
+    mock_workspace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unc_paths = (
+        r"\\host\share\x",
+        "//host/share/x",
+        r"/\host/share/x",
+        r"\/host/share/x",
+        r"\\?\C:\Windows\win.ini",
+    )
+    orig_resolve = Path.resolve
+
+    def guarded_resolve(self: Path, strict: bool = False) -> Path:
+        raw = str(self)
+        if raw.startswith(("\\\\", "//", "/\\", "\\/")) or "host" in raw or "win.ini" in raw:
+            raise AssertionError(f"Path.resolve() was called on UNC/device path: {raw!r}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", guarded_resolve)
+
+    for bad in unc_paths:
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(mock_workspace, bad)
+        with pytest.raises(SecurityError):
+            assert_not_denied(Path(bad))
+
+
+def test_sensitive_reads_blocked_and_hidden_from_listing(
+    workspace_config: WorkspaceConfig,
+) -> None:
+    root = workspace_config.root
+    sensitive_files = (
+        ".git/config",
+        "sub/.git/HEAD",
+        ".mcp.json",
+        "cv/.mcp.json",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".claude/settings.local.json",
+        ".claude/settings.json",
+    )
+    for rel in sensitive_files:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("secret=1\n", encoding="utf-8")
+
+    for rel in sensitive_files:
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(root, rel)
+        with pytest.raises(SecurityError):
+            read_workspace_file(workspace_config, rel)
+
+    for allowed in (
+        ".claude/commands/apply.md",
+        ".claude/skills/job-scraper/SKILL.md",
+        ".agents/skills/mock-search/SKILL.md",
+        ".agents/skills/mock-search/cli/src/cli.ts",
+        "CLAUDE.md",
+    ):
+        res = read_workspace_file(workspace_config, allowed)
+        assert res["path"] == allowed
+
+    root_listing = {e["path"] for e in list_workspace_files(workspace_config, ".")["entries"]}
+    for hidden in (".git", ".mcp.json", ".npmrc", ".pypirc", ".netrc"):
+        assert hidden not in root_listing
+
+    claude_listing = {
+        e["path"] for e in list_workspace_files(workspace_config, ".claude")["entries"]
+    }
+    assert ".claude/settings.local.json" not in claude_listing
+    assert ".claude/settings.json" not in claude_listing
+    assert ".claude/commands" in claude_listing
+
+
 def test_symlink_escape_is_blocked(mock_workspace: Path, tmp_path: Path) -> None:
     outside = tmp_path / "secret.txt"
     outside.write_text("top-secret", encoding="utf-8")
@@ -82,6 +159,18 @@ def test_protected_framework_and_profile_write_guards(
         "salary_lookup.py",
         "cv/bunfig.toml",
         "cv/.npmrc",
+        "cv/CLAUDE.md",
+        "cv/AGENTS.md",
+        "reports/GEMINI.md",
+        "cv/.claude/rules/x.md",
+        "cv/.agents/skills/x.md",
+        "cv/.github/workflows/x.yml",
+        "cv/.gitignore",
+        "cv/.gitattributes",
+        "cv/.gitmodules",
+        "documents/applications/acme/.gitignore",
+        "cv/.git/config",
+        "cv/.hidden/notes.md",
     ):
         with pytest.raises(SecurityError):
             assert_write_allowed(workspace_config, path)
@@ -108,6 +197,8 @@ def test_protected_framework_and_profile_write_guards(
     assert_write_allowed(fw_cfg, "tools/custom.py")
     with pytest.raises(SecurityError):
         assert_write_allowed(fw_cfg, "job_search_tracker.csv")
+    with pytest.raises(SecurityError):
+        assert_write_allowed(fw_cfg, "cv/.git/config")
 
     prof_cfg = WorkspaceConfig(
         root=workspace_config.root,
@@ -115,6 +206,8 @@ def test_protected_framework_and_profile_write_guards(
         allow_profile_edits=True,
     )
     assert_write_allowed(prof_cfg, "CLAUDE.md")
+    with pytest.raises(SecurityError):
+        assert_write_allowed(prof_cfg, "cv/CLAUDE.md")
 
 
 def test_validate_extra_flags() -> None:

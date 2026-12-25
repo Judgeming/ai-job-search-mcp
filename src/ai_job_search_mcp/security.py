@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import tempfile
 
 from .models import SecurityError, ValidationError, WorkspaceConfig
 
 DENIED_HOME_DIRS: tuple[str, ...] = (".ssh", ".aws", ".gnupg")
+DENIED_PATH_SEGMENTS: frozenset[str] = frozenset({".git"})
+DENIED_SENSITIVE_FILES: frozenset[str] = frozenset(
+    {".mcp.json", ".npmrc", ".pypirc", ".netrc"}
+)
+DENIED_CLAUDE_SETTINGS_FILES: frozenset[str] = frozenset(
+    {"settings.json", "settings.local.json"}
+)
+_UNC_PREFIXES: tuple[str, ...] = ("\\\\", "//", "/\\", "\\/")
+
 PROTECTED_FRAMEWORK_PREFIXES: tuple[str, ...] = (
     ".claude",
     ".agents",
@@ -15,8 +25,21 @@ PROTECTED_FRAMEWORK_PREFIXES: tuple[str, ...] = (
     "tools",
     "node_modules",
 )
+PROTECTED_NESTED_DIRS: frozenset[str] = frozenset(
+    {".claude", ".agents", ".github"}
+)
 PROTECTED_FRAMEWORK_FILES: frozenset[str] = frozenset(
-    {"salary_lookup.py", "bunfig.toml", ".npmrc"}
+    {
+        "agents.md",
+        "gemini.md",
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".mcp.json",
+        ".npmrc",
+        "bunfig.toml",
+        "salary_lookup.py",
+    }
 )
 STRUCTURED_STATE_FILES: frozenset[str] = frozenset(
     {"job_search_tracker.csv", "job_scraper/seen_jobs.json"}
@@ -38,6 +61,34 @@ PORTAL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 def _is_env_name(name: str) -> bool:
     lowered = name.lower()
     return lowered == ".env" or lowered.startswith(".env.")
+
+
+def _assert_not_unc_or_device_path(raw: str) -> None:
+    if raw.startswith(_UNC_PREFIXES) or PureWindowsPath(raw).drive.startswith("\\\\"):
+        raise SecurityError(f"UNC and device paths are denied: {raw!r}")
+
+
+def is_denied_entry_name(name: str) -> bool:
+    lowered = name.lower()
+    return (
+        _is_env_name(lowered)
+        or lowered in DENIED_PATH_SEGMENTS
+        or lowered in DENIED_SENSITIVE_FILES
+    )
+
+
+def is_denied_path_parts(parts: Sequence[str]) -> bool:
+    lowered_parts = tuple(part.lower() for part in parts)
+    for idx, segment in enumerate(lowered_parts):
+        if is_denied_entry_name(segment):
+            return True
+        if segment == ".claude" and idx + 1 < len(lowered_parts):
+            if any(
+                sub in DENIED_CLAUDE_SETTINGS_FILES
+                for sub in lowered_parts[idx + 1 :]
+            ):
+                return True
+    return False
 
 
 def _is_same_or_under_dir_by_identity(candidate: Path, base: Path) -> bool:
@@ -67,19 +118,18 @@ def assert_not_denied(path: Path) -> None:
     raw_str = str(path)
     if "\x00" in raw_str:
         raise SecurityError("Path contains a null byte.")
+    _assert_not_unc_or_device_path(raw_str)
 
-    for segment in path.parts:
-        if _is_env_name(segment):
-            raise SecurityError(f"Access to secret file {segment!r} is denied.")
+    if is_denied_path_parts(path.parts):
+        raise SecurityError(f"Access to sensitive path {path} is denied.")
 
     try:
         resolved = path.expanduser().resolve()
     except (OSError, RuntimeError) as exc:
         raise SecurityError(f"Cannot resolve path {path}: {exc}") from exc
 
-    for segment in resolved.parts:
-        if _is_env_name(segment):
-            raise SecurityError(f"Access to secret file {segment!r} is denied.")
+    if is_denied_path_parts(resolved.parts):
+        raise SecurityError(f"Access to sensitive path {resolved} is denied.")
 
     home = Path.home().resolve()
     for dirname in DENIED_HOME_DIRS:
@@ -99,6 +149,7 @@ def resolve_jailed_path(
         raise SecurityError("Path contains a null byte.")
     if not raw.strip():
         raise ValidationError("Path must not be empty.")
+    _assert_not_unc_or_device_path(raw)
 
     root_resolved = root.expanduser().resolve()
     candidate = Path(raw).expanduser()
@@ -160,7 +211,7 @@ def assert_write_allowed(
 
     if not rel or rel == ".":
         raise SecurityError("Refusing to write to the workspace root directory itself.")
-    if parts_lower[0] == ".git":
+    if ".git" in parts_lower:
         raise SecurityError("Writes inside .git/ are unconditionally blocked.")
 
     if not allow_structured and (
@@ -176,22 +227,29 @@ def assert_write_allowed(
             "Writes to CLAUDE.md are blocked unless allow_profile_edits is enabled."
         )
 
-    in_protected_dir = parts_lower[0] in PROTECTED_FRAMEWORK_PREFIXES
+    in_protected_dir = parts_lower[0] in PROTECTED_FRAMEWORK_PREFIXES or any(
+        part in PROTECTED_NESTED_DIRS for part in parts_lower
+    )
     is_protected_file = filename_lower in PROTECTED_FRAMEWORK_FILES
-    if (in_protected_dir or is_protected_file) and not config.allow_framework_edits:
+    is_nested_claude_md = filename_lower == "claude.md" and rel_lower != "claude.md"
+    if (
+        in_protected_dir or is_protected_file or is_nested_claude_md
+    ) and not config.allow_framework_edits:
         raise SecurityError(
             f"Writes to protected framework path {rel!r} are blocked unless "
             "allow_framework_edits is enabled."
         )
 
     if not config.allow_framework_edits and not allow_structured:
-        allowed = (
-            (rel_lower == "claude.md" and config.allow_profile_edits)
-            or any(
-                rel_lower == prefix or rel_lower.startswith(prefix + "/")
-                for prefix in ALLOWED_USER_DATA_WRITE_PREFIXES
-            )
+        in_user_data = any(
+            rel_lower == prefix or rel_lower.startswith(prefix + "/")
+            for prefix in ALLOWED_USER_DATA_WRITE_PREFIXES
         )
+        if in_user_data and any(part.startswith(".") for part in parts_lower):
+            raise SecurityError(
+                f"Writes to hidden paths inside user data ({rel!r}) are blocked."
+            )
+        allowed = (rel_lower == "claude.md" and config.allow_profile_edits) or in_user_data
         if not allowed:
             raise SecurityError(
                 f"Writes outside the user data surface ({rel!r}) are blocked."
