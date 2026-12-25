@@ -20,6 +20,8 @@ from ..security import assert_write_allowed, atomic_write_text
 
 FINDINGS_MARKER = "--- findings ---"
 TEXT_MARKER = "--- text ---"
+_FINDINGS_MARKER_RE = re.compile(r"(?:^|\r?\n)--- findings ---(?:\r?\n|$)")
+_TEXT_MARKER_RE = re.compile(r"(?:^|\r?\n)--- text ---(?:\r?\n|$)")
 HTTP_STATUS_RE = re.compile(r"^HTTP\s+(\d{3})\b", re.MULTILINE)
 
 
@@ -39,11 +41,15 @@ def _parse_guard_output(stdout: str, stderr: str, exit_code: int) -> PostingGuar
     findings: dict[str, Any] = {}
     cleaned_text = ""
 
-    if FINDINGS_MARKER in stdout:
-        before, after = stdout.split(FINDINGS_MARKER, 1)
+    findings_match = _FINDINGS_MARKER_RE.search(stdout)
+    if findings_match is not None:
+        before = stdout[: findings_match.start()]
+        after = stdout[findings_match.end() :]
         verdict = before.strip().splitlines()[0] if before.strip() else ""
-        if TEXT_MARKER in after:
-            findings_raw, text_raw = after.split(TEXT_MARKER, 1)
+        text_match = _TEXT_MARKER_RE.search(after)
+        if text_match is not None:
+            findings_raw = after[: text_match.start()]
+            text_raw = after[text_match.end() :]
             cleaned_text = text_raw.strip()
         else:
             findings_raw = after
