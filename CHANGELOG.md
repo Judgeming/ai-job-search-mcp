@@ -2,6 +2,13 @@
 
 All notable changes to `ai-job-search-mcp` will be documented in this file.
 
+## [0.1.2] - 2026-12-26
+
+### Security
+- **Windows trailing dot/space path guard**: rejected any path segment (other than `.` and `..`) ending in a dot or space inside `resolve_jailed_path`, blocking Windows normalization bypasses such as `cv/CLAUDE.md.`, `cv/CLAUDE.md `, and `cv/AGENTS.md.`.
+- **Additional agent instruction files blocked**: added `CLAUDE.local.md` and `AGENTS.override.md` to `PROTECTED_FRAMEWORK_FILES` so writes are blocked at workspace root and in subfolders unless `--allow-framework-edits` is enabled.
+- **Temporary-directory LaTeX staging and regular-file copy-back**: copied the document folder (skipping symlinks and denied paths) into an isolated temporary staging directory before running LaTeX (`bwrap`, `sandbox-exec`, or terminal-approved), and copied back only verified regular (`lstat` + `O_NOFOLLOW`) `.pdf` and `.log` outputs so compiled documents cannot leak outside files via symlinks or write stray files into `cv/` or `cover_letters/`.
+
 ## [0.1.1] - 2026-12-25
 
 ### Security
