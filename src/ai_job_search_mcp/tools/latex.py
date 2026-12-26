@@ -61,6 +61,7 @@ _BWRAP_RO_PATHS: tuple[str, ...] = (
 
 _TERMINAL_APPROVAL_LOCK = threading.Lock()
 _TTY_PATH = "/dev/tty"
+_LINK_REPARSE_TAGS: frozenset[int] = frozenset({0xA0000003, 0xA000000C})
 
 
 class LatexExecutionMode(str, Enum):
@@ -146,11 +147,24 @@ def _extract_ats_text(pdf_path: Path) -> tuple[int, str, dict[str, Any]]:
     return page_count, text, diagnostics
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        st = path.lstat()
+    except OSError:
+        return False
+    return getattr(st, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
 def _cleanup_aux_files(tex_path: Path) -> list[str]:
     removed: list[str] = []
     for ext in LATEX_AUX_EXTENSIONS:
         candidate = tex_path.with_name(tex_path.stem + ext)
-        if not candidate.is_symlink() and candidate.is_file():
+        if not _is_link_or_junction(candidate) and candidate.is_file():
             candidate.unlink(missing_ok=True)
             removed.append(candidate.name)
     return removed
@@ -160,7 +174,7 @@ def _list_aux_file_names(tex_path: Path) -> list[str]:
     names: list[str] = []
     for ext in LATEX_AUX_EXTENSIONS:
         candidate = tex_path.with_name(tex_path.stem + ext)
-        if candidate.exists() or candidate.is_symlink():
+        if candidate.exists() or _is_link_or_junction(candidate):
             names.append(candidate.name)
     return names
 
@@ -179,13 +193,17 @@ def _copy_doc_dir_to_staging(
     skip_names: frozenset[str] = frozenset(),
     rel_prefix: tuple[str, ...] = (),
 ) -> None:
+    case_insensitive = os.name == "nt" or sys.platform == "win32"
+    effective_skip = (
+        frozenset(name.lower() for name in skip_names) if case_insensitive else skip_names
+    )
     for entry in doc_dir.iterdir():
-        if entry.is_symlink():
+        if _is_link_or_junction(entry):
             continue
         rel_parts = (*rel_prefix, entry.name)
         if is_denied_path_parts(rel_parts):
             continue
-        if not rel_prefix and entry.name in skip_names:
+        if not rel_prefix and (entry.name.lower() if case_insensitive else entry.name) in effective_skip:
             continue
         try:
             st = entry.lstat()
@@ -200,6 +218,8 @@ def _copy_doc_dir_to_staging(
 
 
 def _read_regular_file_bytes(path: Path) -> bytes | None:
+    if _is_link_or_junction(path):
+        return None
     try:
         st = path.lstat()
     except OSError:
@@ -224,8 +244,8 @@ def _read_regular_file_bytes(path: Path) -> bytes | None:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    if path.is_symlink():
-        raise SecurityError(f"Refusing to overwrite symlink {path.name!r}.")
+    if _is_link_or_junction(path):
+        raise SecurityError(f"Refusing to overwrite symlink or junction {path.name!r}.")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent),
@@ -457,10 +477,19 @@ def _build_latex_execution_plan(
     if not approved:
         raise SecurityError(f"LaTeX compilation of {rel_path!r} was denied.")
 
+    scratch_dir = Path(tempfile.mkdtemp(prefix="aijs_latex_home_")).resolve()
+    approved_env = {
+        **minimal_env,
+        "HOME": str(scratch_dir),
+    }
+    if os.name == "nt" or sys.platform == "win32":
+        approved_env["USERPROFILE"] = str(scratch_dir)
+
     return _LatexExecutionPlan(
         mode=LatexExecutionMode.TERMINAL_APPROVED,
         argv=compile_argv,
-        env=minimal_env,
+        env=approved_env,
+        cleanup_paths=(scratch_dir,),
     )
 
 

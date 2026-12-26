@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import os
+import subprocess
 from pathlib import Path
 import sys
 from typing import Any
@@ -429,4 +431,132 @@ def test_compile_isolates_workspace_from_stray_writes(
     assert not (cv_dir / "CLAUDE.md").exists()
     assert not (cv_dir / ".gitignore").exists()
     assert not (cv_dir / ".claude").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only NTFS junction test")
+def test_compile_skips_windows_junction_in_staging(
+    workspace_config: WorkspaceConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside_dir = tmp_path / "outside_latex_junction"
+    outside_dir.mkdir()
+    (outside_dir / "secret.txt").write_text("LEAKED_VIA_JUNCTION", encoding="utf-8")
+
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Junction Check", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_name = tex_file.with_suffix(".pdf").name
+    junction = cfg.root / "cv" / "linked_outside"
+
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        captured: dict[str, Any] = {}
+
+        def fake_compile(
+            argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any
+        ) -> SubprocessResult:
+            captured["junction_exists"] = (cwd / "linked_outside").exists()
+            captured["leaked_files"] = [str(p) for p in cwd.rglob("secret.txt")]
+            (cwd / pdf_name).write_bytes(make_minimal_pdf_bytes("Junction Safe 2022-2026", pages=2))
+            return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
+
+        monkeypatch.setattr(
+            latex, "find_executable", lambda name: name if name == "lualatex" else None
+        )
+        monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+        report, _ = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+        assert report["ok"] is True
+        assert captured["junction_exists"] is False
+        assert captured["leaked_files"] == []
+    finally:
+        subprocess.run(
+            ["cmd", "/c", "rmdir", str(junction)],
+            check=False,
+            capture_output=True,
+        )
+
+
+def test_compile_ignores_stale_uppercase_pdf_and_log_on_windows(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Stale Upper", "\\broken\n")
+    tex_file = cfg.root / tex["path"]
+    stale_pdf = tex_file.with_name(f"{tex_file.stem.upper()}.PDF")
+    stale_log = tex_file.with_name(f"{tex_file.stem.upper()}.LOG")
+    stale_pdf.write_bytes(make_minimal_pdf_bytes("STALE OLD PDF 2020", pages=2))
+    stale_log.write_text("STALE_OLD_LOG_CONTENT\n", encoding="utf-8")
+
+    staged_names: list[str] = []
+
+    def fake_fail(
+        argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any
+    ) -> SubprocessResult:
+        staged_names.extend(p.name for p in cwd.iterdir())
+        return SubprocessResult(
+            argv=argv, returncode=1, stdout="fresh compile failure", stderr="error"
+        )
+
+    monkeypatch.setattr(latex.sys, "platform", "win32")
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
+    monkeypatch.setattr(latex, "run_subprocess", fake_fail)
+
+    report, images = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is False
+    assert images == []
+    assert "STALE_OLD_LOG_CONTENT" not in report["log_tail"]
+    assert report["log_tail"] == "fresh compile failure"
+    lowered_staged = {name.lower() for name in staged_names}
+    assert stale_pdf.name.lower() not in lowered_staged
+    assert stale_log.name.lower() not in lowered_staged
+
+
+def test_compile_windows_terminal_approved_sets_isolated_home_and_cleans_up(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Win Home", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_name = tex_file.with_suffix(".pdf").name
+
+    captured: dict[str, Any] = {}
+
+    def fake_compile(
+        argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any
+    ) -> SubprocessResult:
+        env_override = kwargs.get("env_override")
+        assert isinstance(env_override, dict)
+        captured["env"] = dict(env_override)
+        captured["home_existed_during_compile"] = Path(env_override["HOME"]).is_dir()
+        captured["userprofile_existed_during_compile"] = Path(env_override["USERPROFILE"]).is_dir()
+        (cwd / pdf_name).write_bytes(make_minimal_pdf_bytes("Win Home 2022-2026", pages=2))
+        return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
+
+    monkeypatch.setattr(latex.sys, "platform", "win32")
+    monkeypatch.setattr(
+        latex, "find_executable", lambda name: "lualatex.exe" if name == "lualatex" else None
+    )
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+    report, _ = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is True
+    assert report["execution_mode"] == "terminal_approved"
+    assert captured["home_existed_during_compile"] is True
+    assert captured["userprofile_existed_during_compile"] is True
+
+    home_dir = Path(captured["env"]["HOME"])
+    userprofile_dir = Path(captured["env"]["USERPROFILE"])
+    assert home_dir == userprofile_dir
+    assert home_dir.name.startswith("aijs_latex_home_")
+    assert str(userprofile_dir) != os.environ.get("USERPROFILE")
+    assert not home_dir.exists()
 
