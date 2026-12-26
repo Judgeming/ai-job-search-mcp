@@ -31,6 +31,8 @@ PROTECTED_NESTED_DIRS: frozenset[str] = frozenset(
 PROTECTED_FRAMEWORK_FILES: frozenset[str] = frozenset(
     {
         "agents.md",
+        "agents.override.md",
+        "claude.local.md",
         "gemini.md",
         ".gitignore",
         ".gitattributes",
@@ -66,6 +68,16 @@ def _is_env_name(name: str) -> bool:
 def _assert_not_unc_or_device_path(raw: str) -> None:
     if raw.startswith(_UNC_PREFIXES) or PureWindowsPath(raw).drive.startswith("\\\\"):
         raise SecurityError(f"UNC and device paths are denied: {raw!r}")
+
+
+def _assert_no_trailing_dot_or_space(parts: Sequence[str], raw: str) -> None:
+    for part in parts:
+        if not part or part in (".", ".."):
+            continue
+        if part.endswith((".", " ")):
+            raise SecurityError(
+                f"Path segments ending in a dot or space are denied: {raw!r}"
+            )
 
 
 def is_denied_entry_name(name: str) -> bool:
@@ -152,6 +164,19 @@ def resolve_jailed_path(
     _assert_not_unc_or_device_path(raw)
 
     root_resolved = root.expanduser().resolve()
+    raw_parts = [p for p in re.split(r"[/\\]", raw) if p]
+    root_parts = [p for p in re.split(r"[/\\]", str(root_resolved)) if p]
+    if os.name == "nt":
+        matches_root_prefix = len(raw_parts) >= len(root_parts) and [
+            p.lower() for p in raw_parts[: len(root_parts)]
+        ] == [p.lower() for p in root_parts]
+    else:
+        matches_root_prefix = (
+            len(raw_parts) >= len(root_parts) and raw_parts[: len(root_parts)] == root_parts
+        )
+    check_raw_parts = raw_parts[len(root_parts) :] if matches_root_prefix else raw_parts
+    _assert_no_trailing_dot_or_space(check_raw_parts, raw)
+
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
         candidate = root_resolved / candidate
@@ -167,6 +192,9 @@ def resolve_jailed_path(
 
     if not _is_same_or_under_dir_by_identity(resolved, root_resolved):
         raise SecurityError(f"Path escapes target workspace root: {rel_or_abs!r}")
+
+    rel_posix = workspace_relative_posix(root_resolved, resolved)
+    _assert_no_trailing_dot_or_space(rel_posix.split("/"), raw)
 
     if candidate.is_symlink():
         target = candidate.resolve()

@@ -227,3 +227,57 @@ def test_validate_extra_flags() -> None:
 def test_sanitize_csv_field() -> None:
     assert sanitize_csv_field('rejected, "no feedback"\nnext line') == "rejected - no feedback next line"
     assert sanitize_csv_field(None) == ""
+
+
+def test_trailing_dot_or_space_path_segments_rejected(
+    workspace_config: WorkspaceConfig,
+) -> None:
+    bad_paths = (
+        "cv/CLAUDE.md.",
+        "cv/CLAUDE.md ",
+        "cv/AGENTS.md.",
+        "cv/AGENTS.md ",
+        "cv/CLAUDE.md..",
+        "cv/.claude /rules/x.md",
+        "cv/.claude./rules/x.md",
+        "cv/notes.md.",
+        "cv/notes.md ",
+        r"cv\CLAUDE.md.",
+        ".env.",
+        ".env ",
+    )
+    for bad in bad_paths:
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(workspace_config.root, bad)
+        with pytest.raises(SecurityError):
+            assert_write_allowed(workspace_config, bad)
+
+    assert resolve_jailed_path(workspace_config.root, ".") == workspace_config.root.resolve()
+    assert_write_allowed(workspace_config, "./cv/v1.2_resume.tex")
+    assert_write_allowed(workspace_config, "cv/my resume.tex")
+
+
+def test_claude_local_and_agents_override_blocked(
+    workspace_config: WorkspaceConfig,
+) -> None:
+    blocked = (
+        "CLAUDE.local.md",
+        "cv/CLAUDE.local.md",
+        "cv/claude.local.MD",
+        "AGENTS.override.md",
+        "cv/AGENTS.override.md",
+        "reports/AGENTS.override.md",
+    )
+    for path in blocked:
+        with pytest.raises(SecurityError):
+            assert_write_allowed(workspace_config, path)
+
+    prof_cfg = WorkspaceConfig(
+        root=workspace_config.root,
+        python_executable=workspace_config.python_executable,
+        allow_profile_edits=True,
+    )
+    for path in ("CLAUDE.local.md", "cv/CLAUDE.local.md", "AGENTS.override.md"):
+        with pytest.raises(SecurityError):
+            assert_write_allowed(prof_cfg, path)
+
