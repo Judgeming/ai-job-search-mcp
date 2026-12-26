@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ai-job-search-mcp"
-version = "0.1.1"
+version = "0.1.2"
 description = "Authenticated MCP server connecting the Gemini desktop app and Gemini web to a local ai-job-search workspace using your Google AI subscription."
 readme = "README.md"
 license = { text = "MIT" }
