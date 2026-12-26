@@ -70,6 +70,22 @@ def _assert_not_unc_or_device_path(raw: str) -> None:
         raise SecurityError(f"UNC and device paths are denied: {raw!r}")
 
 
+def _assert_not_drive_relative_or_ads(raw: str) -> None:
+    win = PureWindowsPath(raw)
+    if win.drive and not win.root:
+        raise SecurityError(f"Drive-relative paths are denied: {raw!r}")
+    if win.drive and not (
+        len(win.drive) == 2
+        and win.drive[0].isascii()
+        and win.drive[0].isalpha()
+        and win.drive[1] == ":"
+    ):
+        raise SecurityError(f"Invalid drive syntax in path: {raw!r}")
+    non_drive_parts = win.parts[1:] if win.drive else win.parts
+    if any(":" in part for part in non_drive_parts):
+        raise SecurityError(f"Alternate Data Stream / colon paths are denied: {raw!r}")
+
+
 def _assert_no_trailing_dot_or_space(parts: Sequence[str], raw: str) -> None:
     for part in parts:
         if not part or part in (".", ".."):
@@ -131,6 +147,7 @@ def assert_not_denied(path: Path) -> None:
     if "\x00" in raw_str:
         raise SecurityError("Path contains a null byte.")
     _assert_not_unc_or_device_path(raw_str)
+    _assert_not_drive_relative_or_ads(raw_str)
 
     if is_denied_path_parts(path.parts):
         raise SecurityError(f"Access to sensitive path {path} is denied.")
@@ -162,6 +179,7 @@ def resolve_jailed_path(
     if not raw.strip():
         raise ValidationError("Path must not be empty.")
     _assert_not_unc_or_device_path(raw)
+    _assert_not_drive_relative_or_ads(raw)
 
     root_resolved = root.expanduser().resolve()
     raw_parts = [p for p in re.split(r"[/\\]", raw) if p]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
+import sys
 import pytest
 
 from ai_job_search_mcp.models import (
@@ -280,4 +282,59 @@ def test_claude_local_and_agents_override_blocked(
     for path in ("CLAUDE.local.md", "cv/CLAUDE.local.md", "AGENTS.override.md"):
         with pytest.raises(SecurityError):
             assert_write_allowed(prof_cfg, path)
+
+
+def test_ads_and_drive_relative_paths_rejected(
+    workspace_config: WorkspaceConfig,
+) -> None:
+    bad_paths = (
+        "CLAUDE.md::$DATA",
+        "cv/CLAUDE.local.md::$DATA",
+        ".env::$DATA",
+        ".env:stream",
+        ".git::$DATA",
+        "cv/foo.tex:hidden",
+        "E:cv/foo.tex",
+        "C:Windows/win.ini",
+        "C:",
+    )
+    for bad in bad_paths:
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(workspace_config.root, bad)
+        with pytest.raises(SecurityError):
+            assert_not_denied(Path(bad))
+        with pytest.raises(SecurityError):
+            assert_write_allowed(workspace_config, bad)
+
+    valid_abs = workspace_config.root.resolve() / "cv" / "main.tex"
+    assert resolve_jailed_path(workspace_config.root, str(valid_abs)) == valid_abs
+    assert assert_write_allowed(workspace_config, str(valid_abs)) == valid_abs
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only NTFS junction test")
+def test_windows_junction_escape_is_blocked(
+    mock_workspace: Path,
+    tmp_path: Path,
+) -> None:
+    outside_dir = tmp_path / "outside_junction_target"
+    outside_dir.mkdir()
+    (outside_dir / "secret.txt").write_text("top-secret", encoding="utf-8")
+    junction = mock_workspace / "cv" / "escape_junction"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside_dir)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(mock_workspace, "cv/escape_junction")
+        with pytest.raises(SecurityError):
+            resolve_jailed_path(mock_workspace, "cv/escape_junction/secret.txt")
+    finally:
+        subprocess.run(
+            ["cmd", "/c", "rmdir", str(junction)],
+            check=False,
+            capture_output=True,
+        )
 
