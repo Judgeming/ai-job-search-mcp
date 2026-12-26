@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -28,6 +29,7 @@ from ..runner import build_minimal_env, find_executable, run_subprocess, run_tar
 from ..security import (
     assert_write_allowed,
     atomic_write_text,
+    is_denied_path_parts,
     resolve_jailed_path,
     workspace_relative_posix,
 )
@@ -148,17 +150,96 @@ def _cleanup_aux_files(tex_path: Path) -> list[str]:
     removed: list[str] = []
     for ext in LATEX_AUX_EXTENSIONS:
         candidate = tex_path.with_name(tex_path.stem + ext)
-        if candidate.is_file():
+        if not candidate.is_symlink() and candidate.is_file():
             candidate.unlink(missing_ok=True)
             removed.append(candidate.name)
     return removed
 
 
-def _log_tail(log_path: Path, max_lines: int = 80) -> str:
-    if not log_path.is_file():
+def _list_aux_file_names(tex_path: Path) -> list[str]:
+    names: list[str] = []
+    for ext in LATEX_AUX_EXTENSIONS:
+        candidate = tex_path.with_name(tex_path.stem + ext)
+        if candidate.exists() or candidate.is_symlink():
+            names.append(candidate.name)
+    return names
+
+
+def _log_tail_from_bytes(log_bytes: bytes | None, max_lines: int = 80) -> str:
+    if log_bytes is None:
         return ""
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = log_bytes.decode("utf-8", errors="replace").splitlines()
     return "\n".join(lines[-max_lines:])
+
+
+def _copy_doc_dir_to_staging(
+    doc_dir: Path,
+    stage_dir: Path,
+    *,
+    skip_names: frozenset[str] = frozenset(),
+    rel_prefix: tuple[str, ...] = (),
+) -> None:
+    for entry in doc_dir.iterdir():
+        if entry.is_symlink():
+            continue
+        rel_parts = (*rel_prefix, entry.name)
+        if is_denied_path_parts(rel_parts):
+            continue
+        if not rel_prefix and entry.name in skip_names:
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        dest = stage_dir / entry.name
+        if stat.S_ISDIR(st.st_mode):
+            dest.mkdir(exist_ok=True)
+            _copy_doc_dir_to_staging(entry, dest, rel_prefix=rel_parts)
+        elif stat.S_ISREG(st.st_mode):
+            shutil.copy2(entry, dest, follow_symlinks=False)
+
+
+def _read_regular_file_bytes(path: Path) -> bytes | None:
+    try:
+        st = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise SecurityError(f"Refusing to overwrite symlink {path.name!r}.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _is_bwrap_usable(bwrap_path: str) -> bool:
@@ -223,7 +304,7 @@ def _prompt_terminal_approval(rel_path: str, engine: str) -> bool:
 
 def _build_bwrap_plan(
     config: WorkspaceConfig,
-    resolved_tex: Path,
+    stage_dir: Path,
     engine_path: str,
     bwrap_path: str,
     compile_argv: list[str],
@@ -260,8 +341,8 @@ def _build_bwrap_plan(
                 bwrap_argv.extend(["--ro-bind", prefix, prefix])
                 bound.add(prefix)
 
-    doc_dir = str(resolved_tex.parent)
-    bwrap_argv.extend(["--bind", doc_dir, doc_dir, "--chdir", doc_dir, "--", *compile_argv])
+    stage_dir_str = str(stage_dir)
+    bwrap_argv.extend(["--bind", stage_dir_str, "/work", "--chdir", "/work", "--", *compile_argv])
     bwrap_env = {
         **minimal_env,
         "HOME": "/tmp",
@@ -277,12 +358,12 @@ def _build_bwrap_plan(
 
 
 def _build_sandbox_exec_plan(
-    resolved_tex: Path,
+    stage_dir: Path,
     sandbox_exec: str,
     compile_argv: list[str],
     minimal_env: dict[str, str],
 ) -> _LatexExecutionPlan:
-    doc_dir = _validate_sbpl_path(resolved_tex.parent.as_posix())
+    stage_str = _validate_sbpl_path(stage_dir.as_posix())
     scratch_dir = Path(tempfile.mkdtemp(prefix="aijs_latex_sb_")).resolve()
     try:
         scratch_str = _validate_sbpl_path(scratch_dir.as_posix())
@@ -300,7 +381,7 @@ def _build_sandbox_exec_plan(
                     '(subpath "/System/Library/Fonts") (subpath "/opt/homebrew") '
                     '(subpath "/usr/local") (subpath "/dev"))'
                 ),
-                f'(allow file-read* file-write* (subpath "{doc_dir}") (subpath "{scratch_str}"))',
+                f'(allow file-read* file-write* (subpath "{stage_str}") (subpath "{scratch_str}"))',
                 "",
             ]
         )
@@ -327,6 +408,7 @@ def _build_sandbox_exec_plan(
 def _build_latex_execution_plan(
     config: WorkspaceConfig,
     resolved_tex: Path,
+    stage_dir: Path,
     engine: str,
     engine_path: str,
 ) -> _LatexExecutionPlan:
@@ -346,7 +428,7 @@ def _build_latex_execution_plan(
         if bwrap_path and _is_bwrap_usable(bwrap_path):
             return _build_bwrap_plan(
                 config,
-                resolved_tex,
+                stage_dir,
                 engine_path,
                 bwrap_path,
                 compile_argv,
@@ -360,7 +442,7 @@ def _build_latex_execution_plan(
         )
         if sandbox_exec:
             return _build_sandbox_exec_plan(
-                resolved_tex,
+                stage_dir,
                 sandbox_exec,
                 compile_argv,
                 minimal_env,
@@ -421,21 +503,38 @@ def compile_and_verify_pdf(
     if not engine_path:
         raise ToolExecutionError(f"Required LaTeX engine {spec.engine!r} was not found on PATH.")
 
-    plan = _build_latex_execution_plan(config, resolved_tex, spec.engine, engine_path)
-    try:
-        compile_res = run_subprocess(
-            plan.argv,
-            cwd=resolved_tex.parent,
-            timeout=120.0,
-            env_override=plan.env,
-        )
-    finally:
-        _cleanup_plan_paths(plan.cleanup_paths)
-
     pdf_path = resolved_tex.with_suffix(".pdf")
     log_path = resolved_tex.with_suffix(".log")
 
-    if compile_res.timed_out or compile_res.returncode != 0 or not pdf_path.is_file():
+    stage_dir = Path(tempfile.mkdtemp(prefix="aijs_latex_stage_")).resolve()
+    plan: _LatexExecutionPlan | None = None
+    try:
+        plan = _build_latex_execution_plan(
+            config, resolved_tex, stage_dir, spec.engine, engine_path
+        )
+        _copy_doc_dir_to_staging(
+            resolved_tex.parent,
+            stage_dir,
+            skip_names=frozenset({pdf_path.name, log_path.name}),
+        )
+        compile_res = run_subprocess(
+            plan.argv,
+            cwd=stage_dir,
+            timeout=120.0,
+            env_override=plan.env,
+        )
+        stage_tex = stage_dir / resolved_tex.name
+        pdf_bytes = _read_regular_file_bytes(stage_tex.with_suffix(".pdf"))
+        log_bytes = _read_regular_file_bytes(stage_tex.with_suffix(".log"))
+        staged_aux = _list_aux_file_names(stage_tex)
+    finally:
+        if plan is not None:
+            _cleanup_plan_paths(plan.cleanup_paths)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    if compile_res.timed_out or compile_res.returncode != 0 or pdf_bytes is None:
+        if log_bytes is not None:
+            _atomic_write_bytes(log_path, log_bytes)
         return (
             {
                 "ok": False,
@@ -446,10 +545,12 @@ def compile_and_verify_pdf(
                 "returncode": compile_res.returncode,
                 "timed_out": compile_res.timed_out,
                 "stderr": compile_res.stderr.strip(),
-                "log_tail": _log_tail(log_path) or compile_res.stdout[-4000:],
+                "log_tail": _log_tail_from_bytes(log_bytes) or compile_res.stdout[-4000:],
             },
             [],
         )
+
+    _atomic_write_bytes(pdf_path, pdf_bytes)
 
     pages_check = spec.default_pages if expected_pages is None else expected_pages
     dates_check = spec.default_ascii_dates if ascii_dates is None else ascii_dates
@@ -472,6 +573,9 @@ def compile_and_verify_pdf(
     page_count, ats_text, ats_diagnostics = _extract_ats_text(pdf_path)
     png_images = _render_pdf_pages_png(pdf_path, dpi=render_dpi, max_pages=max_render_pages)
     cleaned_files = _cleanup_aux_files(resolved_tex)
+    for aux_name in staged_aux:
+        if aux_name not in cleaned_files:
+            cleaned_files.append(aux_name)
 
     report: dict[str, Any] = {
         "ok": True,

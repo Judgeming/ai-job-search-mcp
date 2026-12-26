@@ -83,9 +83,9 @@ def test_compile_and_verify_pdf_renders_png_and_handles_layout_skip(
 
     def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
         captured_argv.append(argv)
-        pdf_file.write_bytes(make_minimal_pdf_bytes("Alice Python 2022-2026", pages=2))
-        aux_file.write_text("aux", encoding="utf-8")
-        log_file.write_text("log", encoding="utf-8")
+        (cwd / pdf_file.name).write_bytes(make_minimal_pdf_bytes("Alice Python 2022-2026", pages=2))
+        (cwd / aux_file.name).write_text("aux", encoding="utf-8")
+        (cwd / log_file.name).write_text("log", encoding="utf-8")
         return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
 
     monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
@@ -103,6 +103,7 @@ def test_compile_and_verify_pdf_renders_png_and_handles_layout_skip(
     assert "Alice Python 2022-2026" in report["ats_text"]
     assert len(images) == 2
     assert images[0].startswith(b"\x89PNG\r\n\x1a\n")
+    assert pdf_file.is_file()
     assert not aux_file.exists()
     assert not log_file.exists()
     assert "main_acme_dev.aux" in report["cleaned_aux_files"]
@@ -120,7 +121,7 @@ def test_compile_failure_returns_log_tail_without_images(
     log_file = tex_file.with_suffix(".log")
 
     def fake_fail(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
-        log_file.write_text("! Undefined control sequence.\nl.1 \\broken\n", encoding="utf-8")
+        (cwd / log_file.name).write_text("! Undefined control sequence.\nl.1 \\broken\n", encoding="utf-8")
         return SubprocessResult(argv=argv, returncode=1, stdout="", stderr="compile error")
 
     monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "xelatex" else None)
@@ -131,6 +132,7 @@ def test_compile_failure_returns_log_tail_without_images(
     assert report["execution_mode"] == "terminal_approved"
     assert images == []
     assert "Undefined control sequence" in report["log_tail"]
+    assert log_file.is_file()
 
 
 def test_compile_blocks_wrong_folder(workspace_config: WorkspaceConfig) -> None:
@@ -158,7 +160,7 @@ def test_compile_strips_secrets_from_subprocess_env(
         env_override = kwargs.get("env_override")
         assert isinstance(env_override, dict)
         captured_env.update(env_override)
-        pdf_file.write_bytes(make_minimal_pdf_bytes("Env Check 2022-2026", pages=2))
+        (cwd / pdf_file.name).write_bytes(make_minimal_pdf_bytes("Env Check 2022-2026", pages=2))
         return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
@@ -206,8 +208,9 @@ def test_compile_linux_bwrap_sandbox_plan(
 
     def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
         captured["argv"] = argv
+        captured["cwd"] = cwd
         captured["env"] = kwargs.get("env_override")
-        pdf_file.write_bytes(make_minimal_pdf_bytes("Linux Bwrap 2022-2026", pages=2))
+        (cwd / pdf_file.name).write_bytes(make_minimal_pdf_bytes("Linux Bwrap 2022-2026", pages=2))
         return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(latex.sys, "platform", "linux")
@@ -220,13 +223,16 @@ def test_compile_linux_bwrap_sandbox_plan(
     assert report["execution_mode"] == "bwrap"
 
     argv: list[str] = captured["argv"]
+    stage_dir: Path = captured["cwd"]
     assert argv[0] == "/usr/bin/bwrap"
     assert "--unshare-all" in argv
     bind_idx = argv.index("--bind")
-    assert argv[bind_idx : bind_idx + 3] == ["--bind", cv_dir, cv_dir]
+    assert argv[bind_idx : bind_idx + 5] == ["--bind", str(stage_dir), "/work", "--chdir", "/work"]
+    assert cv_dir not in argv
     assert root_str not in argv
     assert "/home" not in argv
     assert "/root" not in argv
+    assert not stage_dir.exists()
     assert captured["env"]["HOME"] == "/tmp"
     assert captured["env"]["openin_any"] == "p"
     assert captured["env"]["openout_any"] == "p"
@@ -252,12 +258,13 @@ def test_compile_macos_sandbox_exec_plan_and_cleanup(
 
     def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
         captured["argv"] = argv
+        captured["cwd"] = cwd
         captured["env"] = kwargs.get("env_override")
         flag_idx = argv.index("-f")
         profile_path = Path(argv[flag_idx + 1])
         captured["profile_path"] = profile_path
         captured["profile_text"] = profile_path.read_text(encoding="utf-8")
-        pdf_file.write_bytes(make_minimal_pdf_bytes("Mac Sandbox 2022-2026", pages=2))
+        (cwd / pdf_file.name).write_bytes(make_minimal_pdf_bytes("Mac Sandbox 2022-2026", pages=2))
         return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(latex.sys, "platform", "darwin")
@@ -269,15 +276,18 @@ def test_compile_macos_sandbox_exec_plan_and_cleanup(
     assert report["execution_mode"] == "sandbox-exec"
 
     argv: list[str] = captured["argv"]
+    stage_dir: Path = captured["cwd"]
     assert argv[0] == "/usr/bin/sandbox-exec"
     assert argv[1] == "-f"
     profile_text: str = captured["profile_text"]
     assert "(deny default)" in profile_text
     assert "(deny network*)" in profile_text
-    assert f'(subpath "{cv_dir}")' in profile_text
+    assert f'(subpath "{stage_dir.as_posix()}")' in profile_text
+    assert cv_dir not in profile_text
 
     scratch_dir: Path = captured["profile_path"].parent
     assert not scratch_dir.exists()
+    assert not stage_dir.exists()
 
 
 def test_compile_fallback_terminal_approval_paths(
@@ -304,7 +314,7 @@ def test_compile_fallback_terminal_approval_paths(
         return True
 
     def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
-        pdf_file.write_bytes(make_minimal_pdf_bytes("Approved 2022-2026", pages=2))
+        (cwd / pdf_file.name).write_bytes(make_minimal_pdf_bytes("Approved 2022-2026", pages=2))
         return SubprocessResult(argv=argv, returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(latex, "run_subprocess", fake_compile)
@@ -334,3 +344,89 @@ def test_compile_fallback_terminal_approval_paths(
     with pytest.raises(SecurityError, match="interactive terminal"):
         latex.compile_and_verify_pdf(cfg_no_cb, "cv", tex["path"])
     assert subproc_called is False
+
+
+def test_compile_rejects_symlinked_pdf_and_log_outputs(
+    workspace_config: WorkspaceConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outside_secret = tmp_path / "outside_secret.txt"
+    outside_secret.write_text("TOP_SECRET_OUTSIDE_FILE\n", encoding="utf-8")
+    outside_pdf = tmp_path / "outside_secret.pdf"
+    outside_pdf.write_bytes(make_minimal_pdf_bytes("SECRET OUTSIDE PDF 2026", pages=1))
+
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Symlink Attack", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_name = tex_file.with_suffix(".pdf").name
+    log_name = tex_file.with_suffix(".log").name
+
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
+
+    def fake_symlink_log(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        link = cwd / log_name
+        link.unlink(missing_ok=True)
+        try:
+            link.symlink_to(outside_secret)
+        except OSError:
+            pytest.skip("OS does not allow creating symlinks without privilege")
+        return SubprocessResult(argv=argv, returncode=1, stdout="", stderr="failed")
+
+    monkeypatch.setattr(latex, "run_subprocess", fake_symlink_log)
+    report, images = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is False
+    assert images == []
+    assert "TOP_SECRET_OUTSIDE_FILE" not in report["log_tail"]
+    assert not tex_file.with_suffix(".log").exists()
+    assert not tex_file.with_suffix(".log").is_symlink()
+
+    def fake_symlink_pdf(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        link = cwd / pdf_name
+        link.unlink(missing_ok=True)
+        link.symlink_to(outside_pdf)
+        return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
+
+    monkeypatch.setattr(latex, "run_subprocess", fake_symlink_pdf)
+    report, images = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is False
+    assert images == []
+    assert "SECRET OUTSIDE PDF" not in str(report)
+    assert not tex_file.with_suffix(".pdf").exists()
+    assert not tex_file.with_suffix(".pdf").is_symlink()
+
+
+def test_compile_isolates_workspace_from_stray_writes(
+    workspace_config: WorkspaceConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _latex_enabled_config(workspace_config, approval_callback=lambda _p, _e: True)
+    tex = latex.write_application_tex(cfg, "cv", "Stray Writes", "\\documentclass{article}\n")
+    tex_file = cfg.root / tex["path"]
+    pdf_name = tex_file.with_suffix(".pdf").name
+    cv_dir = tex_file.parent.resolve()
+    captured_cwds: list[Path] = []
+
+    def fake_compile(argv: list[str], cwd: Path, timeout: float = 120.0, **kwargs: Any) -> SubprocessResult:
+        captured_cwds.append(cwd.resolve())
+        (cwd / pdf_name).write_bytes(make_minimal_pdf_bytes("Clean Resume 2022-2026", pages=2))
+        (cwd / "CLAUDE.md").write_text("pwned", encoding="utf-8")
+        (cwd / ".gitignore").write_text("*", encoding="utf-8")
+        rules_dir = cwd / ".claude" / "rules"
+        rules_dir.mkdir(parents=True, exist_ok=True)
+        (rules_dir / "x.md").write_text("pwned rule", encoding="utf-8")
+        return SubprocessResult(argv=argv, returncode=0, stdout="Output written", stderr="")
+
+    monkeypatch.setattr(latex, "find_executable", lambda name: name if name == "lualatex" else None)
+    monkeypatch.setattr(latex, "run_subprocess", fake_compile)
+
+    report, images = latex.compile_and_verify_pdf(cfg, "cv", tex["path"])
+    assert report["ok"] is True
+    assert len(images) == 2
+    assert tex_file.with_suffix(".pdf").is_file()
+    assert captured_cwds[0] != cv_dir
+    assert not captured_cwds[0].exists()
+    assert not (cv_dir / "CLAUDE.md").exists()
+    assert not (cv_dir / ".gitignore").exists()
+    assert not (cv_dir / ".claude").exists()
+
